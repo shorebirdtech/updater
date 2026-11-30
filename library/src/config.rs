@@ -66,6 +66,7 @@ pub fn set_running_patch_number(patch_number: Option<usize>) {
     *global_running_patch()
         .lock()
         .expect("Failed to acquire running_patch lock.") = patch_number;
+    crate::crash_reporting::set_active_patch_number(patch_number.unwrap_or(0) as u32);
 }
 
 /// Unit tests should call this to reset the config between tests.
@@ -83,6 +84,7 @@ pub fn testing_reset_config() {
     set_running_patch_number(None);
     LAUNCH_OUTCOME_REPORTED.store(false, std::sync::atomic::Ordering::SeqCst);
     crate::updater::testing_reset_unreadable_state();
+    crate::crash_reporting::reset_for_test();
 }
 
 pub fn check_initialized_and_call<F, R>(

@@ -72,6 +72,7 @@ words:
   - libflutter
   - libupdater
   - logcat
+  - lseek
   - malloc
   - memmap
   - mmap
@@ -79,10 +80,13 @@ words:
   - mocktail
   - msvc
   - nscloud
+  - ONSTACK
   - oslog
+  - pthread
   - pubspec
   - repr
   - reqwest
+  - RESETHAND
   - retryability
   - rlib
   - roundtrips
@@ -97,16 +101,29 @@ words:
   - rustfmt
   - rustls
   - rustup
+  - SBCR
   - serde
   - shorebirdtech
+  - SIGABRT
+  - sigaction
+  - sigaddset
+  - sigaltstack
   - SIGBUS
+  - sigemptyset
+  - SIGINFO
+  - sigmask
+  - SIGSEGV
+  - sigset
+  - SIGSTKSZ
   - sigstore
+  - SIGUSR
   - staticlib
   - subosito
   - subpackages
   - swiftpm
   - symbolication
   - tombstoned
+  - ucontext
   - ureq
   - unbootable
   - unbooted

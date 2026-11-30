@@ -471,3 +471,58 @@ pub extern "C" fn shorebird_report_launch_failure_for_patch(patch_number: usize)
         (),
     );
 }
+
+/// Frame image kind for `shorebird_report_crash`: the release snapshot.
+pub const SHOREBIRD_CRASH_IMAGE_RELEASE: u8 = 1;
+/// Frame image kind for `shorebird_report_crash`: a patch's `dlc.vmcode`.
+pub const SHOREBIRD_CRASH_IMAGE_VMCODE: u8 = 2;
+/// Frame image kind for `shorebird_report_crash`: the Flutter engine.
+pub const SHOREBIRD_CRASH_IMAGE_ENGINE: u8 = 3;
+
+/// Returns whether crash reporting is currently armed for this process.
+/// Armed during `shorebird_init` or after a patch check only when the app has
+/// opted in (`crash_reporting_enabled` defaults to false).
+#[no_mangle]
+pub extern "C" fn shorebird_is_crash_reporting_enabled() -> bool {
+    crate::crash_reporting::is_armed()
+}
+
+/// Records an unhandled Dart exception or engine crash as an `SBCR` v1 record
+/// to the pre-opened crash file descriptor for upload on the next boot.
+///
+/// Does nothing when crash reporting is not armed.
+///
+/// # Safety
+///
+/// `image_kinds` and `pc_offsets` must be valid for `frame_count` elements
+/// when `frame_count > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn shorebird_report_crash(
+    exception_class_id: i32,
+    signal: u8,
+    frame_count: u8,
+    image_kinds: *const u8,
+    pc_offsets: *const u64,
+) {
+    if !crate::crash_reporting::is_armed() {
+        return;
+    }
+    let count = usize::from(frame_count).min(crate::crash_reporting::MAX_CRASH_FRAMES);
+    let (kinds_slice, pcs_slice) = if count > 0 && !image_kinds.is_null() && !pc_offsets.is_null() {
+        unsafe {
+            (
+                std::slice::from_raw_parts(image_kinds, count),
+                std::slice::from_raw_parts(pc_offsets, count),
+            )
+        }
+    } else {
+        (&[][..], &[][..])
+    };
+    crate::crash_reporting::report_crash_from_c_api(
+        exception_class_id,
+        signal,
+        count as u8,
+        kinds_slice,
+        pcs_slice,
+    );
+}

@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
+use crate::crash_reporting::PENDING_CRASH_FILE_NAME;
 use crate::events::PatchEvent;
+use crate::network::CreateCrashReportRequest;
 use crate::yaml::PatchVerificationMode;
 
 use super::lifecycle::{PatchLifecycle, PatchState};
@@ -22,9 +24,16 @@ fn is_default_schema_version(v: &u32) -> bool {
     *v == CURRENT_SCHEMA_VERSION
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// The most events kept waiting to be sent. A device offline for long enough
 /// to queue more drops the oldest, so the state file stays small.
 pub const MAX_QUEUED_EVENTS: usize = 50;
+
+/// The most crash dedup hashes retained per release for local deduplication.
+pub const MAX_REPORTED_CRASH_HASHES: usize = 64;
 
 /// Files and directories under `cache_dir` that shorebird has ever
 /// written. On a release-version change or unparseable state we wipe
@@ -40,7 +49,12 @@ pub const MAX_QUEUED_EVENTS: usize = 50;
 // in-flight devices upgrading from a pre-PR build have all wiped it
 // once on their first release-version change, and nothing on disk
 // references it anymore.
-const SHOREBIRD_OWNED_PATHS: &[&str] = &["patches", "pointers.json", "patches_state.json"];
+const SHOREBIRD_OWNED_PATHS: &[&str] = &[
+    "patches",
+    "pointers.json",
+    "patches_state.json",
+    PENDING_CRASH_FILE_NAME,
+];
 
 /// Records the updater's "state of the world": which patches we have
 /// downloaded or installed, which patch booted last, events that need to
@@ -105,6 +119,17 @@ struct SerializedState {
     /// are dropped so they do not fail the whole state file.
     #[serde(default, deserialize_with = "deserialize_lossy_events")]
     queued_events: Vec<PatchEvent>,
+    /// Whether the app has opted in to crash reporting, updated from
+    /// `PatchCheckResponse`. Defaults to false and survives release upgrades.
+    #[serde(default, skip_serializing_if = "is_false")]
+    crash_reporting_enabled: bool,
+    /// `sha256(release + patch + pcs)` hashes of crashes already uploaded for
+    /// this release so a crash-looping device reports each stack once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reported_crash_hashes: Vec<String>,
+    /// One parsed crash report waiting to be uploaded to `/api/v1/patches/crashes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_crash_report: Option<CreateCrashReportRequest>,
 }
 
 fn deserialize_lossy_events<'de, D>(
@@ -192,6 +217,13 @@ impl UpdaterState {
     }
 }
 
+/// Per-install fields carried across release-version resets.
+struct PreservedState {
+    client_id: String,
+    queued_events: Vec<PatchEvent>,
+    crash_reporting_enabled: bool,
+}
+
 impl UpdaterState {
     fn new(
         cache_dir: PathBuf,
@@ -199,8 +231,7 @@ impl UpdaterState {
         release_version: String,
         patch_public_key: Option<&str>,
         verification_mode: PatchVerificationMode,
-        client_id: String,
-        queued_events: Vec<PatchEvent>,
+        preserved: PreservedState,
     ) -> Self {
         Self {
             lifecycle: PatchLifecycle::load_or_default(cache_dir.clone(), download_dir),
@@ -209,9 +240,12 @@ impl UpdaterState {
             verification_mode,
             serialized_state: SerializedState {
                 schema_version: CURRENT_SCHEMA_VERSION,
-                client_id,
+                client_id: preserved.client_id,
                 release_version,
-                queued_events,
+                queued_events: preserved.queued_events,
+                crash_reporting_enabled: preserved.crash_reporting_enabled,
+                reported_crash_hashes: Vec::new(),
+                pending_crash_report: None,
             },
             regenerated_reason: None,
         }
@@ -259,8 +293,7 @@ impl UpdaterState {
         release_version: &str,
         patch_public_key: Option<&str>,
         verification_mode: PatchVerificationMode,
-        client_id: String,
-        queued_events: Vec<PatchEvent>,
+        preserved: PreservedState,
     ) -> Self {
         for relative in SHOREBIRD_OWNED_PATHS {
             let path = cache_dir.join(relative);
@@ -289,8 +322,7 @@ impl UpdaterState {
             release_version.to_owned(),
             patch_public_key,
             verification_mode,
-            client_id,
-            queued_events,
+            preserved,
         );
         if let Err(e) = state.save() {
             shorebird_warn!("Error saving state {:?}, ignoring.", e);
@@ -322,14 +354,20 @@ impl UpdaterState {
                         loaded.serialized_state.release_version,
                         release_version
                     );
+                    let client_id = loaded.client_id();
                     return Ok(Self::create_new_and_save(
                         cache_dir,
                         download_dir,
                         release_version,
                         patch_public_key,
                         verification_mode,
-                        loaded.client_id(),
-                        loaded.serialized_state.queued_events,
+                        PreservedState {
+                            client_id,
+                            queued_events: loaded.serialized_state.queued_events,
+                            crash_reporting_enabled: loaded
+                                .serialized_state
+                                .crash_reporting_enabled,
+                        },
                     ));
                 }
                 Ok(loaded)
@@ -360,8 +398,11 @@ impl UpdaterState {
                     release_version,
                     patch_public_key,
                     verification_mode,
-                    client_id,
-                    Vec::new(),
+                    PreservedState {
+                        client_id,
+                        queued_events: Vec::new(),
+                        crash_reporting_enabled: false,
+                    },
                 );
                 state.regenerated_reason = regenerated_reason;
                 Ok(state)
@@ -546,6 +587,75 @@ impl UpdaterState {
             }
             None => Ok(()),
         }
+    }
+}
+
+/// Crash reporting opt-in and local deduplication state.
+impl UpdaterState {
+    pub fn crash_reporting_enabled(&self) -> bool {
+        self.serialized_state.crash_reporting_enabled
+    }
+
+    /// Persists the server-controlled crash reporting opt-in flag.
+    /// Turning crash reporting off also drops any unsent crash report.
+    pub fn set_crash_reporting_enabled(&mut self, enabled: bool) -> Result<()> {
+        let mut changed = false;
+        if self.serialized_state.crash_reporting_enabled != enabled {
+            self.serialized_state.crash_reporting_enabled = enabled;
+            changed = true;
+        }
+        if !enabled && self.serialized_state.pending_crash_report.is_some() {
+            self.serialized_state.pending_crash_report = None;
+            changed = true;
+        }
+        if changed {
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    pub fn has_reported_crash(&self, dedup_hash: &str) -> bool {
+        self.serialized_state
+            .reported_crash_hashes
+            .iter()
+            .any(|h| h == dedup_hash)
+    }
+
+    pub fn pending_crash_report(&self) -> Option<&CreateCrashReportRequest> {
+        self.serialized_state.pending_crash_report.as_ref()
+    }
+
+    pub fn set_pending_crash_report(
+        &mut self,
+        report: Option<CreateCrashReportRequest>,
+    ) -> Result<()> {
+        if self.serialized_state.pending_crash_report != report {
+            self.serialized_state.pending_crash_report = report;
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    /// Records `dedup_hash` as uploaded (bounded to [`MAX_REPORTED_CRASH_HASHES`])
+    /// and clears the matching pending crash report.
+    pub fn mark_crash_report_sent(&mut self, dedup_hash: &str) -> Result<()> {
+        let hashes = &mut self.serialized_state.reported_crash_hashes;
+        if !hashes.iter().any(|h| h == dedup_hash) {
+            hashes.push(dedup_hash.to_owned());
+            if hashes.len() > MAX_REPORTED_CRASH_HASHES {
+                let excess = hashes.len() - MAX_REPORTED_CRASH_HASHES;
+                hashes.drain(..excess);
+            }
+        }
+        if self
+            .serialized_state
+            .pending_crash_report
+            .as_ref()
+            .is_some_and(|r| r.dedup_hash == dedup_hash)
+        {
+            self.serialized_state.pending_crash_report = None;
+        }
+        self.save()
     }
 }
 
@@ -1012,5 +1122,48 @@ mod tests {
             reloaded.take_regenerated_reason(),
             Some("invalid_client_id")
         );
+    }
+
+    #[test]
+    fn crash_reporting_enabled_defaults_false_persists_and_survives_release_change() {
+        let tmp = TempDir::new().unwrap();
+        let mut state = load(&tmp, "1.0.0+1");
+        assert!(!state.crash_reporting_enabled());
+
+        state.set_crash_reporting_enabled(true).unwrap();
+        assert!(state.crash_reporting_enabled());
+
+        let reloaded = load(&tmp, "1.0.0+1");
+        assert!(reloaded.crash_reporting_enabled());
+
+        let next_release = load(&tmp, "1.0.0+2");
+        assert!(next_release.crash_reporting_enabled());
+    }
+
+    #[test]
+    fn reported_crash_hashes_deduplicates_bounds_and_clears_on_release_change() {
+        let tmp = TempDir::new().unwrap();
+        let mut state = load(&tmp, "1.0.0+1");
+
+        let first = format!("{:064x}", 1);
+        assert!(!state.has_reported_crash(&first));
+        state.mark_crash_report_sent(&first).unwrap();
+        assert!(state.has_reported_crash(&first));
+
+        // Fill past MAX_REPORTED_CRASH_HASHES and verify oldest is evicted.
+        for i in 2..=(MAX_REPORTED_CRASH_HASHES + 5) {
+            state.mark_crash_report_sent(&format!("{i:064x}")).unwrap();
+        }
+        let reloaded = load(&tmp, "1.0.0+1");
+        assert!(!reloaded.has_reported_crash(&first));
+        assert!(reloaded.has_reported_crash(&format!("{:064x}", MAX_REPORTED_CRASH_HASHES + 5)));
+
+        // Release change clears per-release dedup hashes and wipes pending_crash.bin.
+        std::fs::write(tmp.path().join(PENDING_CRASH_FILE_NAME), b"stale").unwrap();
+        let next_release = load(&tmp, "1.0.0+2");
+        assert!(
+            !next_release.has_reported_crash(&format!("{:064x}", MAX_REPORTED_CRASH_HASHES + 5))
+        );
+        assert!(!tmp.path().join(PENDING_CRASH_FILE_NAME).exists());
     }
 }
