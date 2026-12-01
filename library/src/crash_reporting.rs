@@ -33,8 +33,10 @@ pub const PENDING_CRASH_FILE_NAME: &str = "pending_crash.bin";
 /// Whether crash capture is currently armed for this process.
 static CRASH_CAPTURE_ENABLED: AtomicBool = AtomicBool::new(false);
 
-/// Set once `report_crash_from_c_api` records a crash so a follow-up signal
-/// (such as `SIGABRT` after reporting a Dart crash) does not overwrite it.
+/// Set when `report_crash_from_c_api` records an explicit signal crash
+/// (`signal != 0`) so a chained/re-raised signal does not clobber its frames.
+/// Non-fatal Dart reports (`signal == 0`) leave this clear so later native
+/// signals remain captured for the rest of the process lifetime.
 static EXPLICIT_CRASH_RECORDED: AtomicBool = AtomicBool::new(false);
 
 /// Pre-opened file descriptor for async-signal-safe `SBCR` v1 writes on Unix.
@@ -44,10 +46,28 @@ static CRASH_FD: AtomicI32 = AtomicI32::new(-1);
 /// Active patch number (0 = base release) for async-signal-safe reads.
 static ACTIVE_PATCH_NUMBER: AtomicU32 = AtomicU32::new(0);
 
-/// Path currently armed for crash capture, serialized across `arm`/`disarm`.
-/// On Unix this avoids reopening/closing `CRASH_FD` when already armed for the
-/// same path; on non-Unix it holds the write destination.
-static ARMED_CRASH_PATH: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+struct CaptureState {
+    /// Path currently armed (fd open on Unix, or destination path on non-Unix).
+    armed_path: Option<PathBuf>,
+    /// Storage dir requested by the latest `arm()` call, preserved across
+    /// `pause()` so `resume()` can re-arm without reloading updater state.
+    enabled_storage_dir: Option<PathBuf>,
+    /// True while an add-to-app engine is paused before Dart starts.
+    paused: bool,
+}
+
+impl CaptureState {
+    const fn new() -> Self {
+        Self {
+            armed_path: None,
+            enabled_storage_dir: None,
+            paused: false,
+        }
+    }
+}
+
+/// Serializes `arm`/`disarm`/`pause`/`resume` transitions and fd lifecycle.
+static CAPTURE_STATE: std::sync::Mutex<CaptureState> = std::sync::Mutex::new(CaptureState::new());
 
 /// Image a captured program counter offset is measured against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -214,16 +234,27 @@ pub fn is_armed() -> bool {
 /// Pre-opens `{storage_dir}/pending_crash.bin` for async-signal-safe writes and
 /// installs chaining POSIX signal handlers on Unix.
 ///
+/// While an add-to-app engine is paused ([`pause`]), records `storage_dir` as
+/// opted in without arming capture until [`resume`] is called.
+///
 /// No-op when already armed for the same path so repeated patch checks never
 /// close a file descriptor a concurrent crash write or signal handler could use.
 pub fn arm(storage_dir: &Path) {
-    let mut armed_path = ARMED_CRASH_PATH.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = CAPTURE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state.enabled_storage_dir = Some(storage_dir.to_path_buf());
+    if state.paused {
+        return;
+    }
+    arm_locked(&mut state, storage_dir);
+}
+
+fn arm_locked(state: &mut CaptureState, storage_dir: &Path) {
     let path = pending_crash_path(storage_dir);
     #[cfg(unix)]
     {
         if CRASH_CAPTURE_ENABLED.load(Ordering::Acquire)
             && CRASH_FD.load(Ordering::Acquire) >= 0
-            && armed_path.as_ref() == Some(&path)
+            && state.armed_path.as_ref() == Some(&path)
             && path.exists()
         {
             return;
@@ -231,7 +262,8 @@ pub fn arm(storage_dir: &Path) {
     }
     #[cfg(not(unix))]
     {
-        if CRASH_CAPTURE_ENABLED.load(Ordering::Acquire) && armed_path.as_ref() == Some(&path) {
+        if CRASH_CAPTURE_ENABLED.load(Ordering::Acquire) && state.armed_path.as_ref() == Some(&path)
+        {
             return;
         }
     }
@@ -255,7 +287,7 @@ pub fn arm(storage_dir: &Path) {
                 if old_fd >= 0 {
                     unsafe { libc::close(old_fd) };
                 }
-                *armed_path = Some(path);
+                state.armed_path = Some(path);
                 EXPLICIT_CRASH_RECORDED.store(false, Ordering::Release);
                 CRASH_CAPTURE_ENABLED.store(true, Ordering::Release);
                 unix_signals::install();
@@ -267,7 +299,7 @@ pub fn arm(storage_dir: &Path) {
     }
     #[cfg(not(unix))]
     {
-        *armed_path = Some(path);
+        state.armed_path = Some(path);
         EXPLICIT_CRASH_RECORDED.store(false, Ordering::Release);
         CRASH_CAPTURE_ENABLED.store(true, Ordering::Release);
     }
@@ -276,10 +308,33 @@ pub fn arm(storage_dir: &Path) {
 /// Disarms crash capture, closes any pre-opened descriptor, and removes any
 /// pending crash file on disk.
 pub fn disarm(storage_dir: &Path) {
-    let mut armed_path = ARMED_CRASH_PATH.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = CAPTURE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state.enabled_storage_dir = None;
+    disarm_locked(&mut state, Some(storage_dir));
+}
+
+/// Temporarily disarms crash capture while an add-to-app engine is paused
+/// before running Dart, preserving the opted-in storage dir so [`resume`]
+/// re-arms capture once Dart starts.
+pub fn pause() {
+    let mut state = CAPTURE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state.paused = true;
+    disarm_locked(&mut state, None);
+}
+
+/// Clears the paused state and re-arms crash capture if the app has opted in.
+pub fn resume() {
+    let mut state = CAPTURE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state.paused = false;
+    if let Some(storage_dir) = state.enabled_storage_dir.clone() {
+        arm_locked(&mut state, &storage_dir);
+    }
+}
+
+fn disarm_locked(state: &mut CaptureState, storage_dir: Option<&Path>) {
     CRASH_CAPTURE_ENABLED.store(false, Ordering::Release);
     EXPLICIT_CRASH_RECORDED.store(false, Ordering::Release);
-    *armed_path = None;
+    let prev_path = state.armed_path.take();
     #[cfg(unix)]
     {
         let old_fd = CRASH_FD.swap(-1, Ordering::AcqRel);
@@ -287,20 +342,23 @@ pub fn disarm(storage_dir: &Path) {
             unsafe { libc::close(old_fd) };
         }
     }
-    let path = pending_crash_path(storage_dir);
-    if path.exists() {
-        let _ = std::fs::remove_file(&path);
+    if let Some(path) = storage_dir.map(pending_crash_path).or(prev_path) {
+        if path.exists() {
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }
 
 /// Resets process-global crash capture state between tests.
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn reset_for_test() {
-    let mut armed_path = ARMED_CRASH_PATH.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = CAPTURE_STATE.lock().unwrap_or_else(|e| e.into_inner());
     CRASH_CAPTURE_ENABLED.store(false, Ordering::Release);
     EXPLICIT_CRASH_RECORDED.store(false, Ordering::Release);
     ACTIVE_PATCH_NUMBER.store(0, Ordering::Relaxed);
-    *armed_path = None;
+    state.armed_path = None;
+    state.enabled_storage_dir = None;
+    state.paused = false;
     #[cfg(unix)]
     {
         let old_fd = CRASH_FD.swap(-1, Ordering::AcqRel);
@@ -342,7 +400,9 @@ pub fn report_crash_from_c_api(
         pc_offsets: pcs,
         timestamp: crate::time::unix_timestamp(),
     };
-    EXPLICIT_CRASH_RECORDED.store(true, Ordering::Release);
+    // Latch only for explicit native signal reports so non-fatal Dart reports
+    // (signal == 0) do not blind the process to a later fatal native signal.
+    EXPLICIT_CRASH_RECORDED.store(signal != 0, Ordering::Release);
     write_record_to_fd(&record);
 }
 
@@ -360,7 +420,11 @@ fn write_record_to_fd(record: &CrashRecordV1) {
     }
     #[cfg(not(unix))]
     {
-        if let Some(path) = ARMED_CRASH_PATH.lock().ok().and_then(|slot| slot.clone()) {
+        if let Some(path) = CAPTURE_STATE
+            .lock()
+            .ok()
+            .and_then(|state| state.armed_path.clone())
+        {
             let _ = std::fs::write(path, bytes);
         }
     }
@@ -739,16 +803,94 @@ mod tests {
         assert_eq!(sig_record.signal, libc::SIGSEGV as u8);
         assert_eq!(sig_record.frame_count, 0);
 
-        // Re-arm and record an explicit crash via C API; a subsequent signal
-        // (e.g. SIGABRT after reporting a Dart crash) must not overwrite it.
+        // Re-arm and record an explicit signal crash via C API (signal != 0);
+        // a follow-up signal handler invocation must not clobber its frames.
         arm(tmp.path());
-        report_crash_from_c_api(42, 0, 1, &[CrashImageKind::Vmcode as u8], &[0x4008]);
+        report_crash_from_c_api(
+            0,
+            libc::SIGABRT as u8,
+            1,
+            &[CrashImageKind::Vmcode as u8],
+            &[0x4008],
+        );
         unix_signals::write_signal_record(libc::SIGABRT);
-        let record = take_pending_crash(tmp.path()).expect("explicit crash should persist");
-        assert_eq!(record.exception_class_id, 42);
-        assert_eq!(record.signal, 0);
+        let record = take_pending_crash(tmp.path()).expect("explicit signal crash should persist");
+        assert_eq!(record.exception_class_id, 0);
+        assert_eq!(record.signal, libc::SIGABRT as u8);
         assert_eq!(record.frames().len(), 1);
         assert_eq!(record.frames()[0].pc_offset, 0x4008);
+
+        reset_for_test();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn non_fatal_dart_report_keeps_native_signal_capture_active() {
+        reset_for_test();
+        let tmp = TempDir::new().unwrap();
+        set_active_patch_number(9);
+        arm(tmp.path());
+
+        // Non-fatal Dart report (signal == 0) must not latch against later
+        // native signals in the same process.
+        report_crash_from_c_api(42, 0, 1, &[CrashImageKind::Vmcode as u8], &[0x4008]);
+        assert!(!EXPLICIT_CRASH_RECORDED.load(Ordering::Acquire));
+
+        unix_signals::write_signal_record(libc::SIGSEGV);
+        let record = take_pending_crash(tmp.path()).expect("later SIGSEGV should persist");
+        assert_eq!(record.patch_number, 9);
+        assert_eq!(record.exception_class_id, 0);
+        assert_eq!(record.signal, libc::SIGSEGV as u8);
+        assert_eq!(record.frame_count, 0);
+
+        // Repeat with SIGABRT after another non-fatal Dart report.
+        arm(tmp.path());
+        report_crash_from_c_api(17, 0, 1, &[CrashImageKind::Release as u8], &[0x1234]);
+        unix_signals::write_signal_record(libc::SIGABRT);
+        let record = take_pending_crash(tmp.path()).expect("later SIGABRT should persist");
+        assert_eq!(record.patch_number, 9);
+        assert_eq!(record.signal, libc::SIGABRT as u8);
+
+        reset_for_test();
+    }
+
+    #[test]
+    #[serial]
+    fn pause_disarms_and_resume_rearms_capture() {
+        reset_for_test();
+        let tmp = TempDir::new().unwrap();
+        set_active_patch_number(3);
+
+        // Pause disarms an armed process and drops crashes until resume.
+        arm(tmp.path());
+        assert!(is_armed());
+        pause();
+        assert!(!is_armed());
+        report_crash_from_c_api(11, 0, 1, &[CrashImageKind::Release as u8], &[0x100]);
+        #[cfg(unix)]
+        unix_signals::write_signal_record(libc::SIGSEGV);
+        assert!(!pending_crash_path(tmp.path()).exists());
+
+        resume();
+        assert!(is_armed());
+        report_crash_from_c_api(11, 0, 1, &[CrashImageKind::Release as u8], &[0x100]);
+        let rec = take_pending_crash(tmp.path()).expect("crash after resume should persist");
+        assert_eq!(rec.exception_class_id, 11);
+
+        // arm() called while paused defers arming until resume().
+        reset_for_test();
+        pause();
+        arm(tmp.path());
+        assert!(!is_armed());
+        resume();
+        assert!(is_armed());
+
+        // disarm() while paused clears opt-in so resume() stays disarmed.
+        pause();
+        disarm(tmp.path());
+        resume();
+        assert!(!is_armed());
 
         reset_for_test();
     }
