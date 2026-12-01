@@ -72,6 +72,7 @@ words:
   - libflutter
   - libupdater
   - logcat
+  - longjmp
   - lseek
   - malloc
   - memmap
