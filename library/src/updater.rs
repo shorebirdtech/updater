@@ -1900,13 +1900,21 @@ pub fn report_launch_start() -> anyhow::Result<()> {
     })
 }
 
-/// The engine has built its Shell but hasn't launched Dart: clears the boot
-/// breadcrumb without promoting the patch, so a process that ends before
-/// [`report_launch_resumed`] (an engine created and never run) doesn't mark
-/// the patch Bad. The patch stays the running patch. Clears only a
-/// breadcrumb naming the running patch, so another process's boot stays
-/// armed. Skips the state when this process runs the base release.
+/// The engine has built its Shell but hasn't launched Dart: disarms crash
+/// capture and clears the boot breadcrumb without promoting the patch, so a
+/// process that ends before [`report_launch_resumed`] (an engine created and
+/// never run) doesn't blame the release or mark the patch Bad. The patch stays
+/// the running patch. Clears only a breadcrumb naming the running patch, so
+/// another process's boot stays armed. Skips the state when this process runs
+/// the base release.
 pub fn report_launch_paused() -> anyhow::Result<()> {
+    if crate::config::launch_outcome_reported() {
+        return Ok(());
+    }
+    if with_config(|_| Ok(())).is_err() {
+        return Ok(());
+    }
+    crate::crash_reporting::pause();
     let Some(patch_number) = crate::config::running_patch_number() else {
         return Ok(());
     };
@@ -1914,16 +1922,20 @@ pub fn report_launch_paused() -> anyhow::Result<()> {
     with_mut_state(|state| state.lifecycle_mut().record_boot_pause(patch_number))
 }
 
-/// The engine is launching the root isolate: arms the boot breadcrumb again
-/// for the running patch, the one this process loaded, whatever
-/// `next_boot_patch` says by now. A death from here until
-/// [`report_launch_success`] or [`report_launch_failure`] is a death booting
-/// the patch. A no-op once this process reported its outcome (nothing would
-/// clear the breadcrumb again) and when it runs the base release.
+/// The engine is launching the root isolate: re-arms crash capture if opted in
+/// and arms the boot breadcrumb again for the running patch, the one this
+/// process loaded, whatever `next_boot_patch` says by now. A death from here
+/// until [`report_launch_success`] or [`report_launch_failure`] is a death
+/// booting the patch. A no-op once this process reported its outcome (nothing
+/// would clear the breadcrumb again).
 pub fn report_launch_resumed() -> anyhow::Result<()> {
     if crate::config::launch_outcome_reported() {
         return Ok(());
     }
+    if with_config(|_| Ok(())).is_err() {
+        return Ok(());
+    }
+    crate::crash_reporting::resume();
     let Some(patch_number) = crate::config::running_patch_number() else {
         return Ok(());
     };
@@ -5060,6 +5072,83 @@ mod state_recovery_tests {
         crate::updater::testing_reset_config();
         assert!(crate::report_launch_paused().is_ok());
         assert!(crate::report_launch_resumed().is_ok());
+    }
+
+    /// Add-to-app engines paused before running Dart disarm crash capture on
+    /// both patched and base-release launches, and re-arm it on resume.
+    #[serial]
+    #[test]
+    fn crash_reporting_disarms_while_launch_paused_and_rearms_on_resume() -> Result<()> {
+        for with_patch in [false, true] {
+            let tmp_dir = TempDir::new().unwrap();
+            init_for_testing(&tmp_dir, None);
+            if with_patch {
+                install_fake_patch(1)?;
+            }
+            crate::updater::apply_crash_reporting_setting(true);
+            assert!(crate::crash_reporting::is_armed());
+
+            report_launch_start()?;
+            crate::report_launch_paused()?;
+            assert!(!crate::crash_reporting::is_armed());
+
+            crate::crash_reporting::report_crash_from_c_api(
+                55,
+                0,
+                1,
+                &[crate::crash_reporting::CrashImageKind::Release as u8],
+                &[0x200],
+            );
+            assert!(!crate::crash_reporting::pending_crash_path(tmp_dir.path()).exists());
+
+            crate::report_launch_resumed()?;
+            assert!(crate::crash_reporting::is_armed());
+
+            crate::crash_reporting::report_crash_from_c_api(
+                55,
+                0,
+                1,
+                &[crate::crash_reporting::CrashImageKind::Release as u8],
+                &[0x200],
+            );
+            let rec = crate::crash_reporting::take_pending_crash(tmp_dir.path())
+                .expect("crash after resume should persist");
+            assert_eq!(rec.patch_number, u32::from(with_patch));
+
+            report_launch_success()?;
+            crate::updater::testing_wait_for_event_flushes();
+            // A later paused call after launch outcome does not disarm an
+            // already-running process.
+            crate::report_launch_paused()?;
+            assert!(crate::crash_reporting::is_armed());
+        }
+        Ok(())
+    }
+
+    /// Enabling or disabling crash reporting via patch check while launch is
+    /// paused persists the setting without arming until launch resumes.
+    #[serial]
+    #[test]
+    fn crash_reporting_patch_check_while_paused_gates_arming_until_resume() -> Result<()> {
+        let tmp_dir = TempDir::new().unwrap();
+        init_for_testing(&tmp_dir, None);
+        assert!(!crate::crash_reporting::is_armed());
+
+        report_launch_start()?;
+        crate::report_launch_paused()?;
+        crate::updater::apply_crash_reporting_setting(true);
+        assert!(!crate::crash_reporting::is_armed());
+        assert!(with_state(|s| Ok(s.crash_reporting_enabled()))?);
+
+        crate::report_launch_resumed()?;
+        assert!(crate::crash_reporting::is_armed());
+
+        crate::report_launch_paused()?;
+        assert!(!crate::crash_reporting::is_armed());
+        crate::updater::apply_crash_reporting_setting(false);
+        crate::report_launch_resumed()?;
+        assert!(!crate::crash_reporting::is_armed());
+        Ok(())
     }
 
     /// When a newer patch crashes during boot, it should be marked bad.
