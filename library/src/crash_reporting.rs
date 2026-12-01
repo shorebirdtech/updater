@@ -508,12 +508,21 @@ mod unix_signals {
     /// - the previous handler returns having changed the signal's disposition:
     ///   crash reporters restore the handler they replaced (usually the
     ///   default) and return or re-raise, so the signal is delivered again
-    ///   past us.
+    ///   past us;
+    /// - the previous handler returns with the signal pending: it re-raised or
+    ///   re-queued it. Android's debuggerd handler (our previous handler under
+    ///   `libsigchain` when no other reporter is installed) does this after
+    ///   resetting the kernel disposition directly, a change `libsigchain`'s
+    ///   `sigaction` can't show us.
     ///
     /// A handler that returns from `SIGSEGV`/`SIGBUS` and leaves the
     /// disposition alone either recovered or will fault again into this
     /// handler, which decides again then. A handler that never returns
     /// (`_exit`) leaves no record: a missed crash, never a false one.
+    ///
+    /// `SIGABRT` is recorded even when ignored or when a handler returns,
+    /// since `abort()` terminates regardless; a `SIGABRT` sent with `kill`
+    /// to a handler that returns is the rare false record this accepts.
     pub(super) unsafe fn handle_signal(
         sig: libc::c_int,
         info: *mut libc::siginfo_t,
@@ -521,7 +530,11 @@ mod unix_signals {
         prev: *const libc::sigaction,
     ) {
         match previous_action(prev) {
-            PreviousAction::Ignore => {}
+            PreviousAction::Ignore => {
+                if sig == libc::SIGABRT {
+                    write_signal_record(sig);
+                }
+            }
             PreviousAction::Default => {
                 write_signal_record(sig);
                 run_default_action(sig, prev);
@@ -529,18 +542,29 @@ mod unix_signals {
             PreviousAction::SigInfo(f) => {
                 let before = current_handler(sig);
                 f(sig, info, ucontext);
-                if sig == libc::SIGABRT || current_handler(sig) != before {
+                if is_going_down(sig, before) {
                     write_signal_record(sig);
                 }
             }
             PreviousAction::Plain(f) => {
                 let before = current_handler(sig);
                 f(sig);
-                if sig == libc::SIGABRT || current_handler(sig) != before {
+                if is_going_down(sig, before) {
                     write_signal_record(sig);
                 }
             }
         }
+    }
+
+    /// Whether, after a previous handler returned, the process is going down;
+    /// see [`handle_signal`].
+    unsafe fn is_going_down(sig: libc::c_int, handler_before: Option<usize>) -> bool {
+        if sig == libc::SIGABRT || current_handler(sig) != handler_before {
+            return true;
+        }
+        let mut pending: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut pending);
+        libc::sigpending(&mut pending) == 0 && libc::sigismember(&pending, sig) == 1
     }
 
     /// Restores the default action for `sig` and raises it, so the kernel
@@ -852,6 +876,42 @@ mod tests {
             libc::sigaction(libc::SIGUSR2, &original, std::ptr::null_mut());
         }
         let record = take_pending_crash(tmp.path()).expect("disposition change records");
+        assert_eq!(record.signal, libc::SIGUSR2 as u8);
+
+        // A handler that re-raises the (blocked) signal and returns, as
+        // Android's debuggerd handler does, records.
+        extern "C" fn resending_handler(
+            sig: libc::c_int,
+            _info: *mut libc::siginfo_t,
+            _ucontext: *mut libc::c_void,
+        ) {
+            unsafe { libc::raise(sig) };
+        }
+        extern "C" fn noop_handler(_sig: libc::c_int) {}
+        arm(tmp.path());
+        let mut noop: libc::sigaction = unsafe { std::mem::zeroed() };
+        noop.sa_sigaction = noop_handler as *const () as usize;
+        let mut resending: libc::sigaction = unsafe { std::mem::zeroed() };
+        resending.sa_sigaction = resending_handler as *const () as usize;
+        resending.sa_flags = libc::SA_SIGINFO;
+        unsafe {
+            let mut block: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut block);
+            libc::sigaddset(&mut block, libc::SIGUSR2);
+            let mut old_mask: libc::sigset_t = std::mem::zeroed();
+            libc::sigaction(libc::SIGUSR2, &noop, std::ptr::null_mut());
+            libc::pthread_sigmask(libc::SIG_BLOCK, &block, &mut old_mask);
+            unix_signals::handle_signal(
+                libc::SIGUSR2,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &resending,
+            );
+            // Delivers the pending SIGUSR2 to the no-op handler.
+            libc::pthread_sigmask(libc::SIG_SETMASK, &old_mask, std::ptr::null_mut());
+            libc::sigaction(libc::SIGUSR2, &original, std::ptr::null_mut());
+        }
+        let record = take_pending_crash(tmp.path()).expect("re-raised signal records");
         assert_eq!(record.signal, libc::SIGUSR2 as u8);
 
         // SIGABRT from abort() can't be recovered by returning: abort()
