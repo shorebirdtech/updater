@@ -449,57 +449,110 @@ mod unix_signals {
         info: *mut libc::siginfo_t,
         ucontext: *mut libc::c_void,
     ) {
-        write_signal_record(sig);
+        let prev = match sig {
+            libc::SIGSEGV => &raw const PREV_SIGSEGV,
+            libc::SIGABRT => &raw const PREV_SIGABRT,
+            libc::SIGBUS => &raw const PREV_SIGBUS,
+            _ => std::ptr::null(),
+        };
+        unsafe { handle_signal(sig, info, ucontext, prev) };
+    }
 
-        // Chain to previous handler so other crash reporters and the OS still see it.
-        unsafe {
-            let prev = match sig {
-                libc::SIGSEGV => &raw const PREV_SIGSEGV,
-                libc::SIGABRT => &raw const PREV_SIGABRT,
-                libc::SIGBUS => &raw const PREV_SIGBUS,
-                _ => std::ptr::null(),
-            };
-            chain_previous_action(sig, info, ucontext, prev);
+    /// The previous disposition our handler chains to.
+    enum PreviousAction {
+        SigInfo(extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void)),
+        Plain(extern "C" fn(libc::c_int)),
+        Ignore,
+        Default,
+    }
+
+    unsafe fn previous_action(prev: *const libc::sigaction) -> PreviousAction {
+        if prev.is_null() {
+            return PreviousAction::Default;
+        }
+        let action = *prev;
+        let handler = action.sa_sigaction;
+        if handler == libc::SIG_IGN {
+            return PreviousAction::Ignore;
+        }
+        if handler == 0 || handler == libc::SIG_DFL {
+            return PreviousAction::Default;
+        }
+        if (action.sa_flags & libc::SA_SIGINFO) != 0 {
+            PreviousAction::SigInfo(std::mem::transmute::<
+                usize,
+                extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void),
+            >(handler))
+        } else {
+            PreviousAction::Plain(std::mem::transmute::<usize, extern "C" fn(libc::c_int)>(
+                handler,
+            ))
         }
     }
 
-    pub(super) unsafe fn chain_previous_action(
+    /// The handler installed for `sig` right now, or `None` if it can't be read.
+    unsafe fn current_handler(sig: libc::c_int) -> Option<usize> {
+        let mut current: libc::sigaction = std::mem::zeroed();
+        (libc::sigaction(sig, std::ptr::null(), &mut current) == 0).then_some(current.sa_sigaction)
+    }
+
+    /// Chains to the previous action and records a crash only once the
+    /// process is going down, so a handler that recovers from the signal
+    /// (an app's own `SIGSEGV` recovery, or one that `longjmp`s out) leaves no
+    /// false crash behind for the next launch.
+    ///
+    /// The process is going down when:
+    /// - the previous action is the default one, which we run ourselves;
+    /// - the previous handler returns from `SIGABRT`: `abort()` then restores
+    ///   the default action and raises again, which we never see;
+    /// - the previous handler returns having changed the signal's disposition:
+    ///   crash reporters restore the handler they replaced (usually the
+    ///   default) and return or re-raise, so the signal is delivered again
+    ///   past us.
+    ///
+    /// A handler that returns from `SIGSEGV`/`SIGBUS` and leaves the
+    /// disposition alone either recovered or will fault again into this
+    /// handler, which decides again then. A handler that never returns
+    /// (`_exit`) leaves no record: a missed crash, never a false one.
+    pub(super) unsafe fn handle_signal(
         sig: libc::c_int,
         info: *mut libc::siginfo_t,
         ucontext: *mut libc::c_void,
         prev: *const libc::sigaction,
     ) {
-        if !prev.is_null() {
-            let action = *prev;
-            let is_siginfo = (action.sa_flags & libc::SA_SIGINFO) != 0;
-            if is_siginfo
-                && action.sa_sigaction != 0
-                && action.sa_sigaction != libc::SIG_DFL
-                && action.sa_sigaction != libc::SIG_IGN
-            {
-                let f: extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) =
-                    std::mem::transmute(action.sa_sigaction);
+        match previous_action(prev) {
+            PreviousAction::Ignore => {}
+            PreviousAction::Default => {
+                write_signal_record(sig);
+                run_default_action(sig, prev);
+            }
+            PreviousAction::SigInfo(f) => {
+                let before = current_handler(sig);
                 f(sig, info, ucontext);
-                return;
-            }
-            if !is_siginfo {
-                if action.sa_sigaction == libc::SIG_IGN {
-                    return;
-                }
-                if action.sa_sigaction != libc::SIG_DFL {
-                    let f: extern "C" fn(libc::c_int) = std::mem::transmute(action.sa_sigaction);
-                    f(sig);
-                    return;
+                if sig == libc::SIGABRT || current_handler(sig) != before {
+                    write_signal_record(sig);
                 }
             }
-            // Restore the previous SIG_DFL action before re-raising so the
-            // kernel terminates the process instead of re-entering our handler.
-            libc::sigaction(sig, prev, std::ptr::null_mut());
-        } else {
+            PreviousAction::Plain(f) => {
+                let before = current_handler(sig);
+                f(sig);
+                if sig == libc::SIGABRT || current_handler(sig) != before {
+                    write_signal_record(sig);
+                }
+            }
+        }
+    }
+
+    /// Restores the default action for `sig` and raises it, so the kernel
+    /// terminates the process instead of re-entering our handler.
+    unsafe fn run_default_action(sig: libc::c_int, prev: *const libc::sigaction) {
+        if prev.is_null() {
             let mut dfl: libc::sigaction = std::mem::zeroed();
             dfl.sa_sigaction = libc::SIG_DFL;
             libc::sigemptyset(&mut dfl.sa_mask);
             libc::sigaction(sig, &dfl, std::ptr::null_mut());
+        } else {
+            libc::sigaction(sig, prev, std::ptr::null_mut());
         }
         let mut unblock: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut unblock);
@@ -699,31 +752,34 @@ mod tests {
         );
         assert_eq!(current.sa_flags & libc::SA_RESETHAND, 0);
 
-        // Chaining to SIG_IGN returns without raising/terminating.
+        // Chaining to SIG_IGN returns without raising/terminating or recording.
         let mut ign: libc::sigaction = unsafe { std::mem::zeroed() };
         ign.sa_sigaction = libc::SIG_IGN;
         unsafe {
-            unix_signals::chain_previous_action(
+            unix_signals::handle_signal(
                 libc::SIGUSR1,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 &ign,
             );
         }
+        assert!(take_pending_crash(tmp.path()).is_none());
+        arm(tmp.path());
 
-        // Chaining to a returning SA_SIGINFO handler invokes it every time.
+        // A previous handler that recovers (returns, leaving the disposition
+        // alone) is invoked every time and leaves no crash record.
         PREV_CALLS.store(0, Ordering::SeqCst);
         let mut prev_sa: libc::sigaction = unsafe { std::mem::zeroed() };
         prev_sa.sa_sigaction = prev_siginfo_handler as *const () as usize;
         prev_sa.sa_flags = libc::SA_SIGINFO;
         unsafe {
-            unix_signals::chain_previous_action(
+            unix_signals::handle_signal(
                 libc::SIGSEGV,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 &prev_sa,
             );
-            unix_signals::chain_previous_action(
+            unix_signals::handle_signal(
                 libc::SIGSEGV,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
@@ -731,6 +787,8 @@ mod tests {
             );
         }
         assert_eq!(PREV_CALLS.load(Ordering::SeqCst), 2);
+        assert!(take_pending_crash(tmp.path()).is_none());
+        arm(tmp.path());
 
         // Signal-only crash writes a valid SBCR v1 record with the signal number.
         unix_signals::write_signal_record(libc::SIGSEGV);
@@ -749,6 +807,68 @@ mod tests {
         assert_eq!(record.signal, 0);
         assert_eq!(record.frames().len(), 1);
         assert_eq!(record.frames()[0].pc_offset, 0x4008);
+
+        reset_for_test();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn signal_handler_records_only_when_the_process_goes_down() {
+        // A crash reporter's handler: puts back the action it replaced and
+        // returns, so the signal is delivered again past us. SIGUSR2 starts
+        // at the default here, so it puts back SIG_IGN to make a change the
+        // test can see without terminating the process.
+        extern "C" fn uninstalling_handler(
+            sig: libc::c_int,
+            _info: *mut libc::siginfo_t,
+            _ucontext: *mut libc::c_void,
+        ) {
+            unsafe {
+                let mut ign: libc::sigaction = std::mem::zeroed();
+                ign.sa_sigaction = libc::SIG_IGN;
+                libc::sigaction(sig, &ign, std::ptr::null_mut());
+            }
+        }
+        extern "C" fn returning_plain_handler(_sig: libc::c_int) {}
+
+        reset_for_test();
+        let tmp = TempDir::new().unwrap();
+        arm(tmp.path());
+
+        let mut original: libc::sigaction = unsafe { std::mem::zeroed() };
+        unsafe { libc::sigaction(libc::SIGUSR2, std::ptr::null(), &mut original) };
+
+        let mut uninstalling: libc::sigaction = unsafe { std::mem::zeroed() };
+        uninstalling.sa_sigaction = uninstalling_handler as *const () as usize;
+        uninstalling.sa_flags = libc::SA_SIGINFO;
+        unsafe {
+            unix_signals::handle_signal(
+                libc::SIGUSR2,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &uninstalling,
+            );
+            libc::sigaction(libc::SIGUSR2, &original, std::ptr::null_mut());
+        }
+        let record = take_pending_crash(tmp.path()).expect("disposition change records");
+        assert_eq!(record.signal, libc::SIGUSR2 as u8);
+
+        // SIGABRT from abort() can't be recovered by returning: abort()
+        // raises again with the default action, so a return records.
+        arm(tmp.path());
+        let mut plain: libc::sigaction = unsafe { std::mem::zeroed() };
+        plain.sa_sigaction = returning_plain_handler as *const () as usize;
+        unsafe {
+            unix_signals::handle_signal(
+                libc::SIGABRT,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &plain,
+            );
+        }
+        let record = take_pending_crash(tmp.path()).expect("returning SIGABRT records");
+        assert_eq!(record.signal, libc::SIGABRT as u8);
 
         reset_for_test();
     }
