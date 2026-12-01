@@ -1,0 +1,755 @@
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::sync::atomic::AtomicI32;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+/// Maximum stack frames captured per crash report (16 * 8 = 128 bytes of PCs).
+pub const MAX_CRASH_FRAMES: usize = 16;
+
+/// Magic header for on-disk `pending_crash.bin` (`SBCR`).
+const CRASH_MAGIC: [u8; 4] = *b"SBCR";
+const CRASH_RECORD_VERSION: u8 = 1;
+
+/// Fixed byte size of an `SBCR` v1 binary crash record on disk.
+///
+/// Layout (little-endian):
+/// - `0..4`: magic `"SBCR"`
+/// - `4`: version (`1`)
+/// - `5`: `frame_count` (`0..=16`)
+/// - `6`: `signal` (`u8`, `0` for Dart exceptions)
+/// - `7`: reserved (`0`)
+/// - `8..12`: `patch_number` (`u32`, `0` for base release)
+/// - `12..16`: `exception_class_id` (`i32`, `0` when absent)
+/// - `16..32`: `image_kinds` (`[u8; 16]`)
+/// - `32..160`: `pc_offsets` (`[u64; 16]`)
+/// - `160..168`: `timestamp` (`u64`, Unix seconds, `0` when unavailable)
+pub const CRASH_RECORD_SIZE: usize = 168;
+
+/// File name under `app_storage_dir` for the pre-opened crash record.
+pub const PENDING_CRASH_FILE_NAME: &str = "pending_crash.bin";
+
+/// Whether crash capture is currently armed for this process.
+static CRASH_CAPTURE_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Set once `report_crash_from_c_api` records a crash so a follow-up signal
+/// (such as `SIGABRT` after reporting a Dart crash) does not overwrite it.
+static EXPLICIT_CRASH_RECORDED: AtomicBool = AtomicBool::new(false);
+
+/// Pre-opened file descriptor for async-signal-safe `SBCR` v1 writes on Unix.
+#[cfg(unix)]
+static CRASH_FD: AtomicI32 = AtomicI32::new(-1);
+
+/// Active patch number (0 = base release) for async-signal-safe reads.
+static ACTIVE_PATCH_NUMBER: AtomicU32 = AtomicU32::new(0);
+
+/// Path currently armed for crash capture, serialized across `arm`/`disarm`.
+/// On Unix this avoids reopening/closing `CRASH_FD` when already armed for the
+/// same path; on non-Unix it holds the write destination.
+static ARMED_CRASH_PATH: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// Image a captured program counter offset is measured against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum CrashImageKind {
+    Release = 1,
+    Vmcode = 2,
+    Engine = 3,
+}
+
+impl CrashImageKind {
+    pub fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            1 => Some(Self::Release),
+            2 => Some(Self::Vmcode),
+            3 => Some(Self::Engine),
+            _ => None,
+        }
+    }
+}
+
+/// One frame of a crash stack: the image and byte offset within that image.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CrashFramePayload {
+    pub image_kind: CrashImageKind,
+    pub pc_offset: u64,
+}
+
+/// Fixed-size, async-signal-safe binary crash record written to a pre-opened
+/// file descriptor (`pending_crash.bin`) and read on next boot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrashRecordV1 {
+    pub patch_number: u32,
+    pub exception_class_id: i32,
+    pub signal: u8,
+    pub frame_count: u8,
+    pub image_kinds: [u8; MAX_CRASH_FRAMES],
+    pub pc_offsets: [u64; MAX_CRASH_FRAMES],
+    pub timestamp: u64,
+}
+
+impl CrashRecordV1 {
+    pub fn to_bytes(&self) -> [u8; CRASH_RECORD_SIZE] {
+        let mut buf = [0u8; CRASH_RECORD_SIZE];
+        buf[0..4].copy_from_slice(&CRASH_MAGIC);
+        buf[4] = CRASH_RECORD_VERSION;
+        buf[5] = self.frame_count.min(MAX_CRASH_FRAMES as u8);
+        buf[6] = self.signal;
+        buf[7] = 0;
+        buf[8..12].copy_from_slice(&self.patch_number.to_le_bytes());
+        buf[12..16].copy_from_slice(&self.exception_class_id.to_le_bytes());
+        buf[16..32].copy_from_slice(&self.image_kinds);
+        for (i, pc) in self.pc_offsets.iter().enumerate() {
+            let off = 32 + (i * 8);
+            buf[off..off + 8].copy_from_slice(&pc.to_le_bytes());
+        }
+        buf[160..168].copy_from_slice(&self.timestamp.to_le_bytes());
+        buf
+    }
+
+    pub fn from_bytes(buf: &[u8]) -> Option<Self> {
+        if buf.len() < CRASH_RECORD_SIZE {
+            return None;
+        }
+        if buf[0..4] != CRASH_MAGIC || buf[4] != CRASH_RECORD_VERSION {
+            return None;
+        }
+        let frame_count = buf[5].min(MAX_CRASH_FRAMES as u8);
+        let signal = buf[6];
+        let patch_number = u32::from_le_bytes(buf[8..12].try_into().ok()?);
+        let exception_class_id = i32::from_le_bytes(buf[12..16].try_into().ok()?);
+        let mut image_kinds = [0u8; MAX_CRASH_FRAMES];
+        image_kinds.copy_from_slice(&buf[16..32]);
+        let mut pc_offsets = [0u64; MAX_CRASH_FRAMES];
+        for (i, slot) in pc_offsets.iter_mut().enumerate() {
+            let off = 32 + (i * 8);
+            *slot = u64::from_le_bytes(buf[off..off + 8].try_into().ok()?);
+        }
+        let timestamp = u64::from_le_bytes(buf[160..168].try_into().ok()?);
+        Some(Self {
+            patch_number,
+            exception_class_id,
+            signal,
+            frame_count,
+            image_kinds,
+            pc_offsets,
+            timestamp,
+        })
+    }
+
+    /// Valid frames with known image kinds and 32-bit offsets.
+    pub fn frames(&self) -> Vec<CrashFramePayload> {
+        let count = usize::from(self.frame_count).min(MAX_CRASH_FRAMES);
+        (0..count)
+            .filter_map(|i| {
+                let image_kind = CrashImageKind::from_u8(self.image_kinds[i])?;
+                let pc_offset = self.pc_offsets[i];
+                if pc_offset > u64::from(u32::MAX) {
+                    return None;
+                }
+                Some(CrashFramePayload {
+                    image_kind,
+                    pc_offset,
+                })
+            })
+            .collect()
+    }
+
+    /// Computes `sha256(release_version + patch_number + pcs)` as lowercase hex
+    /// for local and server deduplication. Signal-only records with no frames
+    /// mix in the signal number so distinct signals do not collide.
+    pub fn dedup_hash(&self, release_version: &str) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(release_version.as_bytes());
+        hasher.update(b":");
+        hasher.update(self.patch_number.to_le_bytes());
+        hasher.update(b":");
+        let frames = self.frames();
+        if frames.is_empty() && self.signal != 0 {
+            hasher.update(b"sig:");
+            hasher.update([self.signal]);
+        } else {
+            for frame in frames {
+                hasher.update([frame.image_kind as u8]);
+                hasher.update(frame.pc_offset.to_le_bytes());
+            }
+        }
+        hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    pub fn exception_class_id_opt(&self) -> Option<i32> {
+        (self.exception_class_id != 0).then_some(self.exception_class_id)
+    }
+
+    pub fn signal_opt(&self) -> Option<u8> {
+        (self.signal != 0).then_some(self.signal)
+    }
+
+    pub fn timestamp_opt(&self) -> Option<u64> {
+        (self.timestamp != 0).then_some(self.timestamp)
+    }
+}
+
+/// Returns `{storage_dir}/pending_crash.bin`.
+pub fn pending_crash_path(storage_dir: &Path) -> PathBuf {
+    storage_dir.join(PENDING_CRASH_FILE_NAME)
+}
+
+/// Updates the active patch number read by the async-signal-safe handler.
+pub fn set_active_patch_number(patch_number: u32) {
+    ACTIVE_PATCH_NUMBER.store(patch_number, Ordering::Relaxed);
+}
+
+/// Returns whether crash capture is currently armed.
+pub fn is_armed() -> bool {
+    CRASH_CAPTURE_ENABLED.load(Ordering::Acquire)
+}
+
+/// Pre-opens `{storage_dir}/pending_crash.bin` for async-signal-safe writes and
+/// installs chaining POSIX signal handlers on Unix.
+///
+/// No-op when already armed for the same path so repeated patch checks never
+/// close a file descriptor a concurrent crash write or signal handler could use.
+pub fn arm(storage_dir: &Path) {
+    let mut armed_path = ARMED_CRASH_PATH.lock().unwrap_or_else(|e| e.into_inner());
+    let path = pending_crash_path(storage_dir);
+    #[cfg(unix)]
+    {
+        if CRASH_CAPTURE_ENABLED.load(Ordering::Acquire)
+            && CRASH_FD.load(Ordering::Acquire) >= 0
+            && armed_path.as_ref() == Some(&path)
+            && path.exists()
+        {
+            return;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if CRASH_CAPTURE_ENABLED.load(Ordering::Acquire) && armed_path.as_ref() == Some(&path) {
+            return;
+        }
+    }
+
+    if let Err(err) = std::fs::create_dir_all(storage_dir) {
+        shorebird_warn!("Failed to create storage dir for crash capture: {:?}", err);
+        return;
+    }
+    #[cfg(unix)]
+    {
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+        {
+            Ok(file) => {
+                use std::os::unix::io::IntoRawFd;
+                let new_fd = file.into_raw_fd();
+                let old_fd = CRASH_FD.swap(new_fd, Ordering::AcqRel);
+                if old_fd >= 0 {
+                    unsafe { libc::close(old_fd) };
+                }
+                *armed_path = Some(path);
+                EXPLICIT_CRASH_RECORDED.store(false, Ordering::Release);
+                CRASH_CAPTURE_ENABLED.store(true, Ordering::Release);
+                unix_signals::install();
+            }
+            Err(err) => {
+                shorebird_warn!("Failed to pre-open {:?} for crash capture: {:?}", path, err);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        *armed_path = Some(path);
+        EXPLICIT_CRASH_RECORDED.store(false, Ordering::Release);
+        CRASH_CAPTURE_ENABLED.store(true, Ordering::Release);
+    }
+}
+
+/// Disarms crash capture, closes any pre-opened descriptor, and removes any
+/// pending crash file on disk.
+pub fn disarm(storage_dir: &Path) {
+    let mut armed_path = ARMED_CRASH_PATH.lock().unwrap_or_else(|e| e.into_inner());
+    CRASH_CAPTURE_ENABLED.store(false, Ordering::Release);
+    EXPLICIT_CRASH_RECORDED.store(false, Ordering::Release);
+    *armed_path = None;
+    #[cfg(unix)]
+    {
+        let old_fd = CRASH_FD.swap(-1, Ordering::AcqRel);
+        if old_fd >= 0 {
+            unsafe { libc::close(old_fd) };
+        }
+    }
+    let path = pending_crash_path(storage_dir);
+    if path.exists() {
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// Resets process-global crash capture state between tests.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn reset_for_test() {
+    let mut armed_path = ARMED_CRASH_PATH.lock().unwrap_or_else(|e| e.into_inner());
+    CRASH_CAPTURE_ENABLED.store(false, Ordering::Release);
+    EXPLICIT_CRASH_RECORDED.store(false, Ordering::Release);
+    ACTIVE_PATCH_NUMBER.store(0, Ordering::Relaxed);
+    *armed_path = None;
+    #[cfg(unix)]
+    {
+        let old_fd = CRASH_FD.swap(-1, Ordering::AcqRel);
+        if old_fd >= 0 {
+            unsafe { libc::close(old_fd) };
+        }
+    }
+}
+
+/// Records a crash from the C ABI (`shorebird_report_crash`) using the
+/// lock-free active patch number and pre-opened `pending_crash.bin` fd.
+/// Does nothing when crash reporting is not armed.
+pub fn report_crash_from_c_api(
+    exception_class_id: i32,
+    signal: u8,
+    frame_count: u8,
+    image_kinds: &[u8],
+    pc_offsets: &[u64],
+) {
+    if !is_armed() {
+        return;
+    }
+    let count = usize::from(frame_count)
+        .min(MAX_CRASH_FRAMES)
+        .min(image_kinds.len())
+        .min(pc_offsets.len());
+    let mut kinds = [0u8; MAX_CRASH_FRAMES];
+    let mut pcs = [0u64; MAX_CRASH_FRAMES];
+    if count > 0 {
+        kinds[..count].copy_from_slice(&image_kinds[..count]);
+        pcs[..count].copy_from_slice(&pc_offsets[..count]);
+    }
+    let record = CrashRecordV1 {
+        patch_number: ACTIVE_PATCH_NUMBER.load(Ordering::Relaxed),
+        exception_class_id,
+        signal,
+        frame_count: count as u8,
+        image_kinds: kinds,
+        pc_offsets: pcs,
+        timestamp: crate::time::unix_timestamp(),
+    };
+    EXPLICIT_CRASH_RECORDED.store(true, Ordering::Release);
+    write_record_to_fd(&record);
+}
+
+fn write_record_to_fd(record: &CrashRecordV1) {
+    let bytes = record.to_bytes();
+    #[cfg(unix)]
+    {
+        let fd = CRASH_FD.load(Ordering::Acquire);
+        if fd >= 0 {
+            unsafe {
+                libc::lseek(fd, 0, libc::SEEK_SET);
+                libc::write(fd, bytes.as_ptr().cast(), bytes.len());
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if let Some(path) = ARMED_CRASH_PATH.lock().ok().and_then(|slot| slot.clone()) {
+            let _ = std::fs::write(path, bytes);
+        }
+    }
+}
+
+/// Reads and removes `{storage_dir}/pending_crash.bin` if present and valid.
+pub fn take_pending_crash(storage_dir: &Path) -> Option<CrashRecordV1> {
+    let path = pending_crash_path(storage_dir);
+    let bytes = std::fs::read(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    CrashRecordV1::from_bytes(&bytes)
+}
+
+#[cfg(unix)]
+mod unix_signals {
+    use super::*;
+    use std::sync::Once;
+
+    static INSTALL_ONCE: Once = Once::new();
+    static mut PREV_SIGSEGV: libc::sigaction = unsafe { std::mem::zeroed() };
+    static mut PREV_SIGABRT: libc::sigaction = unsafe { std::mem::zeroed() };
+    static mut PREV_SIGBUS: libc::sigaction = unsafe { std::mem::zeroed() };
+
+    pub fn install() {
+        INSTALL_ONCE.call_once(|| unsafe {
+            let mut old_ss: libc::stack_t = std::mem::zeroed();
+            if libc::sigaltstack(std::ptr::null(), &mut old_ss) == 0
+                && (old_ss.ss_flags & libc::SS_DISABLE) != 0
+            {
+                let stack_size = libc::SIGSTKSZ.max(16384);
+                let ss_sp = libc::malloc(stack_size);
+                if !ss_sp.is_null() {
+                    let ss = libc::stack_t {
+                        ss_sp,
+                        ss_flags: 0,
+                        ss_size: stack_size,
+                    };
+                    libc::sigaltstack(&ss, std::ptr::null_mut());
+                }
+            }
+
+            // Omit SA_RESETHAND so handlers that recover and return (such as
+            // ART's implicit null-check SIGSEGV handler on Android) keep the
+            // chain intact for subsequent signals instead of leaving SIG_DFL.
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = signal_handler as *const () as usize;
+            sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+            libc::sigemptyset(&mut sa.sa_mask);
+
+            libc::sigaction(libc::SIGSEGV, &sa, &raw mut PREV_SIGSEGV);
+            libc::sigaction(libc::SIGABRT, &sa, &raw mut PREV_SIGABRT);
+            libc::sigaction(libc::SIGBUS, &sa, &raw mut PREV_SIGBUS);
+        });
+    }
+
+    pub(super) fn write_signal_record(sig: libc::c_int) {
+        if !CRASH_CAPTURE_ENABLED.load(Ordering::Acquire)
+            || EXPLICIT_CRASH_RECORDED.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let fd = CRASH_FD.load(Ordering::Acquire);
+        if fd < 0 {
+            return;
+        }
+        let raw_time = unsafe { libc::time(std::ptr::null_mut()) };
+        let timestamp = if raw_time > 0 { raw_time as u64 } else { 0 };
+        let record = CrashRecordV1 {
+            patch_number: ACTIVE_PATCH_NUMBER.load(Ordering::Relaxed),
+            exception_class_id: 0,
+            signal: sig as u8,
+            frame_count: 0,
+            image_kinds: [0; MAX_CRASH_FRAMES],
+            pc_offsets: [0; MAX_CRASH_FRAMES],
+            timestamp,
+        };
+        let bytes = record.to_bytes();
+        unsafe {
+            libc::lseek(fd, 0, libc::SEEK_SET);
+            libc::write(fd, bytes.as_ptr().cast(), bytes.len());
+        }
+    }
+
+    pub(super) extern "C" fn signal_handler(
+        sig: libc::c_int,
+        info: *mut libc::siginfo_t,
+        ucontext: *mut libc::c_void,
+    ) {
+        write_signal_record(sig);
+
+        // Chain to previous handler so other crash reporters and the OS still see it.
+        unsafe {
+            let prev = match sig {
+                libc::SIGSEGV => &raw const PREV_SIGSEGV,
+                libc::SIGABRT => &raw const PREV_SIGABRT,
+                libc::SIGBUS => &raw const PREV_SIGBUS,
+                _ => std::ptr::null(),
+            };
+            chain_previous_action(sig, info, ucontext, prev);
+        }
+    }
+
+    pub(super) unsafe fn chain_previous_action(
+        sig: libc::c_int,
+        info: *mut libc::siginfo_t,
+        ucontext: *mut libc::c_void,
+        prev: *const libc::sigaction,
+    ) {
+        if !prev.is_null() {
+            let action = *prev;
+            let is_siginfo = (action.sa_flags & libc::SA_SIGINFO) != 0;
+            if is_siginfo
+                && action.sa_sigaction != 0
+                && action.sa_sigaction != libc::SIG_DFL
+                && action.sa_sigaction != libc::SIG_IGN
+            {
+                let f: extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) =
+                    std::mem::transmute(action.sa_sigaction);
+                f(sig, info, ucontext);
+                return;
+            }
+            if !is_siginfo {
+                if action.sa_sigaction == libc::SIG_IGN {
+                    return;
+                }
+                if action.sa_sigaction != libc::SIG_DFL {
+                    let f: extern "C" fn(libc::c_int) = std::mem::transmute(action.sa_sigaction);
+                    f(sig);
+                    return;
+                }
+            }
+            // Restore the previous SIG_DFL action before re-raising so the
+            // kernel terminates the process instead of re-entering our handler.
+            libc::sigaction(sig, prev, std::ptr::null_mut());
+        } else {
+            let mut dfl: libc::sigaction = std::mem::zeroed();
+            dfl.sa_sigaction = libc::SIG_DFL;
+            libc::sigemptyset(&mut dfl.sa_mask);
+            libc::sigaction(sig, &dfl, std::ptr::null_mut());
+        }
+        let mut unblock: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut unblock);
+        libc::sigaddset(&mut unblock, sig);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &unblock, std::ptr::null_mut());
+        libc::raise(sig);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serial_test::serial;
+    use tempfile::TempDir;
+
+    #[test]
+    fn round_trips_sbcr_v1_record_and_dedup_hash() {
+        let mut image_kinds = [0u8; MAX_CRASH_FRAMES];
+        let mut pc_offsets = [0u64; MAX_CRASH_FRAMES];
+        image_kinds[0] = CrashImageKind::Vmcode as u8;
+        pc_offsets[0] = 0x4008;
+        image_kinds[1] = CrashImageKind::Release as u8;
+        pc_offsets[1] = 0x12340;
+
+        let record = CrashRecordV1 {
+            patch_number: 3,
+            exception_class_id: 42,
+            signal: 0,
+            frame_count: 2,
+            image_kinds,
+            pc_offsets,
+            timestamp: 1_700_000_000,
+        };
+
+        let bytes = record.to_bytes();
+        assert_eq!(bytes.len(), CRASH_RECORD_SIZE);
+        let decoded = CrashRecordV1::from_bytes(&bytes).expect("valid SBCR v1");
+        assert_eq!(decoded, record);
+        assert_eq!(
+            decoded.frames(),
+            vec![
+                CrashFramePayload {
+                    image_kind: CrashImageKind::Vmcode,
+                    pc_offset: 0x4008,
+                },
+                CrashFramePayload {
+                    image_kind: CrashImageKind::Release,
+                    pc_offset: 0x12340,
+                },
+            ]
+        );
+
+        let h1 = decoded.dedup_hash("1.2.3+4");
+        let h2 = decoded.dedup_hash("1.2.3+5");
+        assert_eq!(h1.len(), 64);
+        assert!(h1.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
+        assert_ne!(h1, h2);
+
+        let mut other_patch = decoded.clone();
+        other_patch.patch_number = 4;
+        assert_ne!(h1, other_patch.dedup_hash("1.2.3+4"));
+
+        let mut other_pc = decoded.clone();
+        other_pc.pc_offsets[0] = 0x400c;
+        assert_ne!(h1, other_pc.dedup_hash("1.2.3+4"));
+    }
+
+    #[test]
+    fn rejects_invalid_sbcr_bytes() {
+        assert!(CrashRecordV1::from_bytes(&[0u8; 10]).is_none());
+        let mut bad_magic = [0u8; CRASH_RECORD_SIZE];
+        bad_magic[0..4].copy_from_slice(b"NOPE");
+        bad_magic[4] = 1;
+        assert!(CrashRecordV1::from_bytes(&bad_magic).is_none());
+
+        let mut bad_version = [0u8; CRASH_RECORD_SIZE];
+        bad_version[0..4].copy_from_slice(b"SBCR");
+        bad_version[4] = 2;
+        assert!(CrashRecordV1::from_bytes(&bad_version).is_none());
+    }
+
+    #[test]
+    fn filters_unknown_image_kind_and_out_of_range_pc() {
+        let mut image_kinds = [0u8; MAX_CRASH_FRAMES];
+        let mut pc_offsets = [0u64; MAX_CRASH_FRAMES];
+        image_kinds[0] = 99; // unknown
+        pc_offsets[0] = 0x100;
+        image_kinds[1] = CrashImageKind::Engine as u8;
+        pc_offsets[1] = u64::from(u32::MAX) + 1; // out of 32-bit range
+        image_kinds[2] = CrashImageKind::Release as u8;
+        pc_offsets[2] = 0x200;
+
+        let record = CrashRecordV1 {
+            patch_number: 0,
+            exception_class_id: 0,
+            signal: 0,
+            frame_count: 3,
+            image_kinds,
+            pc_offsets,
+            timestamp: 0,
+        };
+        assert_eq!(
+            record.frames(),
+            vec![CrashFramePayload {
+                image_kind: CrashImageKind::Release,
+                pc_offset: 0x200,
+            }]
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn report_crash_is_noop_when_disarmed_and_writes_when_armed() {
+        reset_for_test();
+        let tmp = TempDir::new().unwrap();
+
+        report_crash_from_c_api(17, 0, 1, &[CrashImageKind::Release as u8], &[0x1234]);
+        assert!(!pending_crash_path(tmp.path()).exists());
+
+        set_active_patch_number(5);
+        arm(tmp.path());
+        assert!(is_armed());
+        report_crash_from_c_api(17, 0, 1, &[CrashImageKind::Vmcode as u8], &[0x5678]);
+
+        let record = take_pending_crash(tmp.path()).expect("pending crash should exist");
+        assert_eq!(record.patch_number, 5);
+        assert_eq!(record.exception_class_id, 17);
+        assert_eq!(record.frames().len(), 1);
+        assert_eq!(record.frames()[0].image_kind, CrashImageKind::Vmcode);
+        assert_eq!(record.frames()[0].pc_offset, 0x5678);
+        assert!(!pending_crash_path(tmp.path()).exists());
+
+        disarm(tmp.path());
+        assert!(!is_armed());
+        reset_for_test();
+    }
+
+    #[test]
+    fn signal_only_dedup_hash_distinguishes_signals() {
+        let base = CrashRecordV1 {
+            patch_number: 2,
+            exception_class_id: 0,
+            signal: 11,
+            frame_count: 0,
+            image_kinds: [0; MAX_CRASH_FRAMES],
+            pc_offsets: [0; MAX_CRASH_FRAMES],
+            timestamp: 0,
+        };
+        let mut other = base.clone();
+        other.signal = 6;
+        assert_ne!(base.dedup_hash("1.0.0+1"), other.dedup_hash("1.0.0+1"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn arm_for_same_path_reuses_existing_fd() {
+        reset_for_test();
+        let tmp = TempDir::new().unwrap();
+
+        arm(tmp.path());
+        let first_fd = CRASH_FD.load(Ordering::Acquire);
+        assert!(first_fd >= 0);
+
+        arm(tmp.path());
+        assert_eq!(CRASH_FD.load(Ordering::Acquire), first_fd);
+
+        reset_for_test();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn signal_handler_preserves_explicit_crash_and_chains_without_resethand() {
+        use std::sync::atomic::AtomicUsize;
+
+        static PREV_CALLS: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn prev_siginfo_handler(
+            _sig: libc::c_int,
+            _info: *mut libc::siginfo_t,
+            _ucontext: *mut libc::c_void,
+        ) {
+            PREV_CALLS.fetch_add(1, Ordering::SeqCst);
+        }
+
+        reset_for_test();
+        let tmp = TempDir::new().unwrap();
+        set_active_patch_number(7);
+        arm(tmp.path());
+
+        // Verify installed handler omits SA_RESETHAND so returning handlers
+        // (e.g. ART implicit null checks) keep the chain active.
+        let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::sigaction(libc::SIGSEGV, std::ptr::null(), &mut current) },
+            0
+        );
+        assert_eq!(current.sa_flags & libc::SA_RESETHAND, 0);
+
+        // Chaining to SIG_IGN returns without raising/terminating.
+        let mut ign: libc::sigaction = unsafe { std::mem::zeroed() };
+        ign.sa_sigaction = libc::SIG_IGN;
+        unsafe {
+            unix_signals::chain_previous_action(
+                libc::SIGUSR1,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &ign,
+            );
+        }
+
+        // Chaining to a returning SA_SIGINFO handler invokes it every time.
+        PREV_CALLS.store(0, Ordering::SeqCst);
+        let mut prev_sa: libc::sigaction = unsafe { std::mem::zeroed() };
+        prev_sa.sa_sigaction = prev_siginfo_handler as *const () as usize;
+        prev_sa.sa_flags = libc::SA_SIGINFO;
+        unsafe {
+            unix_signals::chain_previous_action(
+                libc::SIGSEGV,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &prev_sa,
+            );
+            unix_signals::chain_previous_action(
+                libc::SIGSEGV,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &prev_sa,
+            );
+        }
+        assert_eq!(PREV_CALLS.load(Ordering::SeqCst), 2);
+
+        // Signal-only crash writes a valid SBCR v1 record with the signal number.
+        unix_signals::write_signal_record(libc::SIGSEGV);
+        let sig_record = take_pending_crash(tmp.path()).expect("signal crash should persist");
+        assert_eq!(sig_record.patch_number, 7);
+        assert_eq!(sig_record.signal, libc::SIGSEGV as u8);
+        assert_eq!(sig_record.frame_count, 0);
+
+        // Re-arm and record an explicit crash via C API; a subsequent signal
+        // (e.g. SIGABRT after reporting a Dart crash) must not overwrite it.
+        arm(tmp.path());
+        report_crash_from_c_api(42, 0, 1, &[CrashImageKind::Vmcode as u8], &[0x4008]);
+        unix_signals::write_signal_record(libc::SIGABRT);
+        let record = take_pending_crash(tmp.path()).expect("explicit crash should persist");
+        assert_eq!(record.exception_class_id, 42);
+        assert_eq!(record.signal, 0);
+        assert_eq!(record.frames().len(), 1);
+        assert_eq!(record.frames()[0].pc_offset, 0x4008);
+
+        reset_for_test();
+    }
+}

@@ -9,6 +9,7 @@ use std::path::Path;
 use std::string::ToString;
 
 use crate::config::{current_arch, current_platform, UpdateConfig};
+use crate::crash_reporting::{CrashFramePayload, CrashRecordV1};
 use crate::events::PatchEvent;
 use crate::file_errors::{FileOperation, IoResultExt};
 use crate::http::{find_header, Header, Request, ResponseHandler, SendFn, PLATFORM_SEND};
@@ -21,10 +22,15 @@ fn patches_events_url(base_url: &str) -> String {
     format!("{base_url}/api/v1/patches/events")
 }
 
+pub fn patches_crashes_url(base_url: &str) -> String {
+    format!("{base_url}/api/v1/patches/crashes")
+}
+
 pub type PatchCheckRequestFn = fn(&str, PatchCheckRequest) -> anyhow::Result<PatchCheckResponse>;
 pub type DownloadToPathFn =
     fn(url: &str, dest: &Path, resume_from: u64) -> anyhow::Result<DownloadResult>;
 pub type ReportEventFn = fn(&str, CreatePatchEventRequest) -> anyhow::Result<()>;
+pub type ReportCrashFn = fn(&str, CreateCrashReportRequest) -> anyhow::Result<()>;
 
 /// Result of a download operation.
 #[derive(Debug, Clone)]
@@ -44,6 +50,8 @@ pub struct NetworkHooks {
     pub download_to_path_fn: DownloadToPathFn,
     /// The function to call to report patch install success.
     pub report_event_fn: ReportEventFn,
+    /// The function to call to upload a crash report.
+    pub report_crash_fn: ReportCrashFn,
 }
 
 // We have to implement Debug by hand since fn types don't implement it.
@@ -53,6 +61,7 @@ impl core::fmt::Debug for NetworkHooks {
             .field("patch_check_request_fn", &"<fn>")
             .field("download_to_path_fn", &"<fn>")
             .field("report_event_fn", &"<fn>")
+            .field("report_crash_fn", &"<fn>")
             .finish()
     }
 }
@@ -63,6 +72,7 @@ impl Default for NetworkHooks {
             patch_check_request_fn: patch_check_request_default,
             download_to_path_fn: download_to_path_default,
             report_event_fn: report_event_default,
+            report_crash_fn: report_crash_default,
         }
     }
 }
@@ -151,6 +161,19 @@ fn report_event_with(
     send: SendFn,
     url: &str,
     request: CreatePatchEventRequest,
+) -> anyhow::Result<()> {
+    post_json(send, url, &request, Some(REPORT_EVENT_TIMEOUT))?;
+    Ok(())
+}
+
+pub fn report_crash_default(url: &str, request: CreateCrashReportRequest) -> anyhow::Result<()> {
+    report_crash_with(PLATFORM_SEND, url, request)
+}
+
+fn report_crash_with(
+    send: SendFn,
+    url: &str,
+    request: CreateCrashReportRequest,
 ) -> anyhow::Result<()> {
     post_json(send, url, &request, Some(REPORT_EVENT_TIMEOUT))?;
     Ok(())
@@ -460,10 +483,23 @@ pub fn testing_set_network_hooks(
                 patch_check_request_fn,
                 download_to_path_fn,
                 report_event_fn,
+                report_crash_fn: report_crash_default,
             };
         }
         None => {
             panic!("testing_set_network_hooks called before config was initialized");
+        }
+    });
+}
+
+#[cfg(test)]
+pub fn testing_set_report_crash_hook(report_crash_fn: ReportCrashFn) {
+    crate::config::with_config_mut(|maybe_config| match maybe_config {
+        Some(config) => {
+            config.network_hooks.report_crash_fn = report_crash_fn;
+        }
+        None => {
+            panic!("testing_set_report_crash_hook called before config was initialized");
         }
     });
 }
@@ -648,6 +684,50 @@ pub struct CreatePatchEventRequest {
     pub(crate) event: PatchEvent,
 }
 
+/// Identifier-free crash report body for `POST /api/v1/patches/crashes`.
+///
+/// Intentionally carries no `client_id`, device name, or runtime strings.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CreateCrashReportRequest {
+    pub app_id: String,
+    pub release_version: String,
+    pub patch_number: u32,
+    pub platform: String,
+    pub arch: String,
+    pub dedup_hash: String,
+    pub frames: Vec<CrashFramePayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exception_class_id: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<u64>,
+}
+
+impl CreateCrashReportRequest {
+    /// Builds a crash report payload from a parsed `SBCR` v1 record.
+    /// Returns `None` when the record carries neither valid frames nor a signal.
+    pub fn from_record(config: &UpdateConfig, record: &CrashRecordV1) -> Option<Self> {
+        let frames = record.frames();
+        let signal = record.signal_opt();
+        if frames.is_empty() && signal.is_none() {
+            return None;
+        }
+        Some(Self {
+            app_id: config.app_id.clone(),
+            release_version: config.release_version.clone(),
+            patch_number: record.patch_number,
+            platform: current_platform().to_string(),
+            arch: current_arch().to_string(),
+            dedup_hash: record.dedup_hash(&config.release_version),
+            frames,
+            exception_class_id: record.exception_class_id_opt(),
+            signal,
+            timestamp: record.timestamp_opt(),
+        })
+    }
+}
+
 /// A response from the server telling us the latest state of patches for this release.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PatchCheckResponse {
@@ -659,6 +739,10 @@ pub struct PatchCheckResponse {
     /// uninstalled from the device and not booted from.
     #[serde(default)]
     pub rolled_back_patch_numbers: Option<Vec<usize>>,
+
+    /// Whether crash reporting is opted in for this app. Defaults to false.
+    #[serde(default)]
+    pub crash_reporting_enabled: bool,
 }
 
 impl PatchCheckResponse {
@@ -677,6 +761,16 @@ pub fn send_patch_event(event: PatchEvent, config: &UpdateConfig) -> anyhow::Res
     let report_event_fn = config.network_hooks.report_event_fn;
     let url = &patches_events_url(&config.base_url);
     report_event_fn(url, request)
+}
+
+/// Uploads an identifier-free crash report to `POST /api/v1/patches/crashes`.
+pub fn send_crash_report(
+    request: CreateCrashReportRequest,
+    config: &UpdateConfig,
+) -> anyhow::Result<()> {
+    let report_crash_fn = config.network_hooks.report_crash_fn;
+    let url = patches_crashes_url(&config.base_url);
+    report_crash_fn(&url, request)
 }
 
 /// Downloads the file at `url` to `path`, optionally resuming from byte offset
@@ -1548,6 +1642,148 @@ mod tests {
                 event_request(),
             );
             assert!(result.is_err());
+        }
+    }
+
+    #[test]
+    fn patch_check_response_crash_reporting_enabled_defaults_false() {
+        let omitted: PatchCheckResponse =
+            serde_json::from_str(r#"{"patch_available": false}"#).unwrap();
+        assert!(!omitted.crash_reporting_enabled);
+
+        let enabled: PatchCheckResponse =
+            serde_json::from_str(r#"{"patch_available": false, "crash_reporting_enabled": true}"#)
+                .unwrap();
+        assert!(enabled.crash_reporting_enabled);
+    }
+
+    #[test]
+    fn create_crash_report_request_serializes_without_client_id() {
+        let req = super::CreateCrashReportRequest {
+            app_id: "17a28ec1-00cf-452d-bdf9-dbb9acb78600".to_string(),
+            release_version: "1.2.3+4".to_string(),
+            patch_number: 2,
+            platform: "ios".to_string(),
+            arch: "aarch64".to_string(),
+            dedup_hash: "a".repeat(64),
+            frames: vec![crate::crash_reporting::CrashFramePayload {
+                image_kind: crate::crash_reporting::CrashImageKind::Vmcode,
+                pc_offset: 0x4008,
+            }],
+            exception_class_id: Some(42),
+            signal: None,
+            timestamp: Some(1_700_000_000),
+        };
+        let value = serde_json::to_value(&req).unwrap();
+        let obj = value.as_object().unwrap();
+        assert!(!obj.contains_key("client_id"));
+        assert!(!obj.contains_key("signal"));
+        assert_eq!(obj["app_id"], "17a28ec1-00cf-452d-bdf9-dbb9acb78600");
+        assert_eq!(obj["release_version"], "1.2.3+4");
+        assert_eq!(obj["patch_number"], 2);
+        assert_eq!(obj["platform"], "ios");
+        assert_eq!(obj["arch"], "aarch64");
+        assert_eq!(obj["dedup_hash"], "a".repeat(64));
+        assert_eq!(obj["exception_class_id"], 42);
+        assert_eq!(obj["timestamp"], 1_700_000_000);
+        assert_eq!(
+            obj["frames"],
+            serde_json::json!([{"image_kind": "vmcode", "pc_offset": 0x4008}])
+        );
+    }
+
+    #[test]
+    fn from_record_accepts_signal_only_record_and_rejects_empty_non_signal() {
+        #[derive(Debug)]
+        struct DummyFileProvider;
+        impl crate::ExternalFileProvider for DummyFileProvider {
+            fn open(&self) -> anyhow::Result<Box<dyn crate::ReadSeek>> {
+                unimplemented!()
+            }
+        }
+        let config = crate::config::UpdateConfig {
+            storage_dir: std::path::PathBuf::new(),
+            download_dir: std::path::PathBuf::new(),
+            auto_update: true,
+            channel: "stable".to_string(),
+            app_id: "17a28ec1-00cf-452d-bdf9-dbb9acb78600".to_string(),
+            release_version: "1.0.0+1".to_string(),
+            host_version: "1.0.0+1".to_string(),
+            host_bundle_id: None,
+            libapp_path: std::path::PathBuf::new(),
+            base_url: "https://api.shorebird.dev".to_string(),
+            network_hooks: crate::network::NetworkHooks::default(),
+            file_provider: std::sync::Arc::new(DummyFileProvider),
+            patch_public_key: None,
+            patch_verification: crate::yaml::PatchVerificationMode::Strict,
+        };
+        let empty = crate::crash_reporting::CrashRecordV1 {
+            patch_number: 1,
+            exception_class_id: 0,
+            signal: 0,
+            frame_count: 0,
+            image_kinds: [0; crate::crash_reporting::MAX_CRASH_FRAMES],
+            pc_offsets: [0; crate::crash_reporting::MAX_CRASH_FRAMES],
+            timestamp: 1_700_000_000,
+        };
+        assert!(super::CreateCrashReportRequest::from_record(&config, &empty).is_none());
+
+        let sig_record = crate::crash_reporting::CrashRecordV1 {
+            signal: 11,
+            ..empty
+        };
+        let req = super::CreateCrashReportRequest::from_record(&config, &sig_record)
+            .expect("signal-only record should build request");
+        assert_eq!(req.signal, Some(11));
+        assert!(req.frames.is_empty());
+        assert_eq!(
+            req.dedup_hash,
+            sig_record.dedup_hash(&config.release_version)
+        );
+    }
+
+    #[test]
+    fn report_crash_posts_to_patches_crashes_endpoint() {
+        let req = super::CreateCrashReportRequest {
+            app_id: "17a28ec1-00cf-452d-bdf9-dbb9acb78600".to_string(),
+            release_version: "1.0.0+1".to_string(),
+            patch_number: 0,
+            platform: "android".to_string(),
+            arch: "aarch64".to_string(),
+            dedup_hash: "b".repeat(64),
+            frames: vec![crate::crash_reporting::CrashFramePayload {
+                image_kind: crate::crash_reporting::CrashImageKind::Release,
+                pc_offset: 0x1000,
+            }],
+            exception_class_id: None,
+            signal: None,
+            timestamp: None,
+        };
+        for (name, send) in TRANSPORTS {
+            for status in [204, 202] {
+                let mut server = mockito::Server::new();
+                let mock = server
+                    .mock("POST", "/api/v1/patches/crashes")
+                    .match_header("content-type", "application/json; charset=utf-8")
+                    .match_body(mockito::Matcher::Json(serde_json::json!({
+                        "app_id": "17a28ec1-00cf-452d-bdf9-dbb9acb78600",
+                        "release_version": "1.0.0+1",
+                        "patch_number": 0,
+                        "platform": "android",
+                        "arch": "aarch64",
+                        "dedup_hash": "b".repeat(64),
+                        "frames": [{"image_kind": "release", "pc_offset": 0x1000}],
+                    })))
+                    .with_status(status)
+                    .create();
+                super::report_crash_with(
+                    send,
+                    &super::patches_crashes_url(&server.url()),
+                    req.clone(),
+                )
+                .unwrap_or_else(|e| panic!("{name} status {status}: {e}"));
+                mock.assert();
+            }
         }
     }
 }
