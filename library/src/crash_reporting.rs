@@ -386,6 +386,12 @@ mod unix_signals {
 
     pub fn install() {
         INSTALL_ONCE.call_once(|| unsafe {
+            // An alternate signal stack is per-thread, so this covers only
+            // the thread that first arms. Android's bionic gives every pthread
+            // one; elsewhere (iOS, macOS, Linux) a stack overflow on another
+            // thread can't run our handler and leaves no record. Left as is:
+            // native stack overflows are rare and a miss is never a false
+            // record.
             let mut old_ss: libc::stack_t = std::mem::zeroed();
             if libc::sigaltstack(std::ptr::null(), &mut old_ss) == 0
                 && (old_ss.ss_flags & libc::SS_DISABLE) != 0
