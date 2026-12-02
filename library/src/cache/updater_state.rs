@@ -24,10 +24,6 @@ fn is_default_schema_version(v: &u32) -> bool {
     *v == CURRENT_SCHEMA_VERSION
 }
 
-fn is_false(v: &bool) -> bool {
-    !*v
-}
-
 /// The most events kept waiting to be sent. A device offline for long enough
 /// to queue more drops the oldest, so the state file stays small.
 pub const MAX_QUEUED_EVENTS: usize = 50;
@@ -119,10 +115,6 @@ struct SerializedState {
     /// are dropped so they do not fail the whole state file.
     #[serde(default, deserialize_with = "deserialize_lossy_events")]
     queued_events: Vec<PatchEvent>,
-    /// Whether the app has opted in to crash reporting, updated from
-    /// `PatchCheckResponse`. Defaults to false and survives release upgrades.
-    #[serde(default, skip_serializing_if = "is_false")]
-    crash_reporting_enabled: bool,
     /// `sha256(release + patch + pcs)` hashes of crashes already uploaded for
     /// this release so a crash-looping device reports each stack once.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -221,7 +213,6 @@ impl UpdaterState {
 struct PreservedState {
     client_id: String,
     queued_events: Vec<PatchEvent>,
-    crash_reporting_enabled: bool,
 }
 
 impl UpdaterState {
@@ -243,7 +234,6 @@ impl UpdaterState {
                 client_id: preserved.client_id,
                 release_version,
                 queued_events: preserved.queued_events,
-                crash_reporting_enabled: preserved.crash_reporting_enabled,
                 reported_crash_hashes: Vec::new(),
                 pending_crash_report: None,
             },
@@ -364,9 +354,6 @@ impl UpdaterState {
                         PreservedState {
                             client_id,
                             queued_events: loaded.serialized_state.queued_events,
-                            crash_reporting_enabled: loaded
-                                .serialized_state
-                                .crash_reporting_enabled,
                         },
                     ));
                 }
@@ -401,7 +388,6 @@ impl UpdaterState {
                     PreservedState {
                         client_id,
                         queued_events: Vec::new(),
-                        crash_reporting_enabled: false,
                     },
                 );
                 state.regenerated_reason = regenerated_reason;
@@ -590,30 +576,8 @@ impl UpdaterState {
     }
 }
 
-/// Crash reporting opt-in and local deduplication state.
+/// Local crash-report deduplication and pending-upload state.
 impl UpdaterState {
-    pub fn crash_reporting_enabled(&self) -> bool {
-        self.serialized_state.crash_reporting_enabled
-    }
-
-    /// Persists the server-controlled crash reporting opt-in flag.
-    /// Turning crash reporting off also drops any unsent crash report.
-    pub fn set_crash_reporting_enabled(&mut self, enabled: bool) -> Result<()> {
-        let mut changed = false;
-        if self.serialized_state.crash_reporting_enabled != enabled {
-            self.serialized_state.crash_reporting_enabled = enabled;
-            changed = true;
-        }
-        if !enabled && self.serialized_state.pending_crash_report.is_some() {
-            self.serialized_state.pending_crash_report = None;
-            changed = true;
-        }
-        if changed {
-            self.save()?;
-        }
-        Ok(())
-    }
-
     pub fn has_reported_crash(&self, dedup_hash: &str) -> bool {
         self.serialized_state
             .reported_crash_hashes
@@ -1125,19 +1089,28 @@ mod tests {
     }
 
     #[test]
-    fn crash_reporting_enabled_defaults_false_persists_and_survives_release_change() {
+    fn legacy_state_with_crash_reporting_enabled_deserializes_cleanly() {
         let tmp = TempDir::new().unwrap();
+        let client_id = "17a28ec1-00cf-452d-bdf9-dbb9acb78600";
+        let state_path = tmp.path().join(STATE_FILE_NAME);
+        std::fs::write(
+            &state_path,
+            serde_json::json!({
+                "client_id": client_id,
+                "release_version": "1.0.0+1",
+                "crash_reporting_enabled": true,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
         let mut state = load(&tmp, "1.0.0+1");
-        assert!(!state.crash_reporting_enabled());
+        assert_eq!(state.client_id(), client_id);
+        assert_eq!(state.take_regenerated_reason(), None);
 
-        state.set_crash_reporting_enabled(true).unwrap();
-        assert!(state.crash_reporting_enabled());
-
-        let reloaded = load(&tmp, "1.0.0+1");
-        assert!(reloaded.crash_reporting_enabled());
-
-        let next_release = load(&tmp, "1.0.0+2");
-        assert!(next_release.crash_reporting_enabled());
+        state.save().unwrap();
+        let saved = std::fs::read_to_string(&state_path).unwrap();
+        assert!(!saved.contains("crash_reporting_enabled"));
     }
 
     #[test]

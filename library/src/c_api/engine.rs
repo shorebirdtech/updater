@@ -480,8 +480,8 @@ pub const SHOREBIRD_CRASH_IMAGE_VMCODE: u8 = 2;
 pub const SHOREBIRD_CRASH_IMAGE_ENGINE: u8 = 3;
 
 /// Returns whether crash reporting is currently armed for this process.
-/// Armed during `shorebird_init` or after a patch check only when the app has
-/// opted in (`crash_reporting_enabled` defaults to false).
+/// Armed during `shorebird_init` only when `crash_reporting: true` is set in
+/// `shorebird.yaml` (defaults to false).
 #[no_mangle]
 pub extern "C" fn shorebird_is_crash_reporting_enabled() -> bool {
     crate::crash_reporting::is_armed()
