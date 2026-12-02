@@ -19,8 +19,14 @@ runs:
       env:
         FLUTTER_VERSION: ${{ inputs.flutter_version }}
         FLUTTER_CHANNEL: ${{ inputs.channel }}
-      run: |
+      run: | # zizmor: ignore[github-env] ref is checked to tag/branch characters below; the PATH entries are the SDK it clones
         ref="${FLUTTER_VERSION:-${FLUTTER_CHANNEL:-stable}}"
+        # ref becomes part of the GITHUB_PATH lines below; allow only
+        # tag/branch characters so an input can't add its own PATH entry.
+        if [[ ! "$ref" =~ ^[A-Za-z0-9._+-]+$ ]]; then
+          echo "::error::Invalid Flutter version or channel: $ref"
+          exit 1
+        fi
         flutter_dir="$RUNNER_TOOL_CACHE/flutter-$ref"
         if [ ! -x "$flutter_dir/bin/flutter" ]; then
           rm -rf "$flutter_dir"
