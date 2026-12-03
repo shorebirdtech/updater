@@ -374,13 +374,13 @@ impl PatchLifecycle {
         installed_assets_dir(&self.state_root, n)
     }
 
-    /// Directory containing patched asset files (`{state_root}/patches/{N}/assets/files`)
+    /// Root directory for installed patch assets (`{state_root}/patches/{N}/assets`)
     /// when patch `n` carries an installed asset manifest and files tree.
-    pub fn installed_assets_files_dir(&self, n: usize) -> Option<PathBuf> {
+    pub fn installed_assets_root(&self, n: usize) -> Option<PathBuf> {
         let assets_dir = self.installed_assets_dir(n);
         let files_dir = asset_manifest::asset_files_path(&assets_dir);
         (asset_manifest::manifest_path(&assets_dir).is_file() && files_dir.is_dir())
-            .then_some(files_dir)
+            .then_some(assets_dir)
     }
 
     fn patches_root(&self) -> PathBuf {
@@ -2812,9 +2812,9 @@ mod tests {
 
         // Corrupt asset size fails validation and marks patch Bad.
         let asset = lc
-            .installed_assets_files_dir(1)
+            .installed_assets_root(1)
             .unwrap()
-            .join("assets/logo.png");
+            .join("files/assets/logo.png");
         std::fs::write(&asset, b"12").unwrap();
         assert!(lc
             .validate_next_boot_patch(None, PatchVerificationMode::default())
@@ -2836,7 +2836,7 @@ mod tests {
         assert!(lc.read_state(2).is_none());
         assert_eq!(lc.pointers().next_boot_patch, None);
         assert!(!lc.installed_artifact_path(2).exists());
-        assert!(lc.installed_assets_files_dir(2).is_some());
+        assert!(lc.installed_assets_root(2).is_some());
 
         lc.cleanup_unreferenced_patch_dirs();
         assert!(!lc.patch_dir(2).exists());

@@ -313,7 +313,8 @@ pub extern "C" fn shorebird_next_boot_patch_path() -> *mut c_char {
     )
 }
 
-/// The path to the patched assets directory for the patch that will boot on
+/// The path to the patched assets root directory (`patches/<N>/assets`,
+/// containing `manifest.json` and `files/`) for the patch that will boot on
 /// the next run of the app, or NULL if there is no next patch or it carries
 /// no patched assets. The caller must free the returned string with
 /// `shorebird_free_string`.
