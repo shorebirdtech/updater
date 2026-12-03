@@ -85,6 +85,13 @@ fn engine_error(error: crate::engine_callbacks::HttpError, url: &str) -> anyhow:
     }
 }
 
+/// rustls on aws-lc-rs, which offers the hybrid X25519MLKEM768 key exchange
+/// first and falls back to X25519 (see library/Cargo.toml).
+#[cfg(any(not(engine_http), test))]
+fn tls_crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::aws_lc_rs::default_provider()
+}
+
 /// Sends through `ureq`.
 #[cfg(any(not(engine_http), test))]
 pub fn ureq_send(request: &Request, handler: &mut dyn ResponseHandler) -> anyhow::Result<()> {
@@ -99,6 +106,7 @@ pub fn ureq_send(request: &Request, handler: &mut dyn ResponseHandler) -> anyhow
             .tls_config(
                 TlsConfig::builder()
                     .root_certs(RootCerts::PlatformVerifier)
+                    .unversioned_rustls_crypto_provider(std::sync::Arc::new(tls_crypto_provider()))
                     .build(),
             )
             .build()
@@ -163,6 +171,17 @@ pub fn ureq_send(request: &Request, handler: &mut dyn ResponseHandler) -> anyhow
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tls_offers_hybrid_post_quantum_key_exchange_first() {
+        let groups: Vec<_> = tls_crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|g| g.name())
+            .collect();
+        assert_eq!(groups[0], rustls::NamedGroup::X25519MLKEM768);
+        assert!(groups.contains(&rustls::NamedGroup::X25519));
+    }
 
     #[test]
     fn find_header_ignores_case() {
