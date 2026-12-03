@@ -12,12 +12,18 @@ pub const SUPPORTED_VERSION: u32 = 1;
 
 /// Framework-owned `flutter_assets` keys that patches must never override so
 /// runtime asset and font registries stay governed by the release bundle.
-pub const POISON_ASSET_KEYS: [&str; 5] = [
+///
+/// `shorebird.yaml` is the compiled config the engine and updater read
+/// (app_id, base_url, patch_public_key): it is read from the store-signed
+/// release bundle, and stays that way, so a patch can never change the key
+/// its own signature is checked against.
+pub const POISON_ASSET_KEYS: [&str; 6] = [
     "AssetManifest.json",
     "AssetManifest.bin",
     "AssetManifest.bin.json",
     "FontManifest.json",
     "NOTICES.Z",
+    "shorebird.yaml",
 ];
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -250,7 +256,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_all_five_poison_keys() {
+    fn rejects_all_poison_keys() {
         assert_eq!(
             POISON_ASSET_KEYS,
             [
@@ -259,6 +265,7 @@ mod tests {
                 "AssetManifest.bin.json",
                 "FontManifest.json",
                 "NOTICES.Z",
+                "shorebird.yaml",
             ]
         );
         let root = Path::new("/tmp/patches/1/assets/files");
@@ -269,6 +276,10 @@ mod tests {
             assert!(asset_path_for_key(root, poison).is_err());
         }
         let nested = manifest_json_with("assets/docs/NOTICES.Z", VALID_HASH);
+        assert!(PatchAssetManifest::parse(nested.as_bytes()).is_ok());
+        // Only the bundled config at the root is the engine's; a project
+        // asset of the same name elsewhere is an ordinary asset.
+        let nested = manifest_json_with("assets/shorebird.yaml", VALID_HASH);
         assert!(PatchAssetManifest::parse(nested.as_bytes()).is_ok());
     }
 
