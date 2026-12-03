@@ -44,7 +44,7 @@ jobs:
       - uses: dart-lang/setup-dart@2286a0c042b44434fe26d292bbce8d34f7ec662b # v1.8.2
       - run: dart pub global activate --source git https://github.com/shorebirdtech/shorebird --git-path packages/shorebird_ci --git-ref 4ac36102f6e2440bc2a9dc372e330de69940d5b3
       - name: Verify CI coverage
-        run: shorebird_ci verify || echo "::warning::e2e test branch: activate lines point at shorebird main"
+        run: shorebird_ci verify || echo "::warning::e2e test branch, activate lines point at shorebird main"
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
         with:
