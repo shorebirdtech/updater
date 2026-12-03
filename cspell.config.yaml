@@ -75,6 +75,7 @@ words:
   - lseek
   - malloc
   - memmap
+  - MLKEM
   - mmap
   - mockall
   - mocktail
