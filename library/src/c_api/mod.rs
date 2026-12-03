@@ -1349,7 +1349,9 @@ mod test {
         let c_dir = shorebird_next_boot_patch_assets_dir();
         let dir = to_rust(c_dir).unwrap();
         unsafe { shorebird_free_string(c_dir) };
-        let path = Path::new(&dir).join("a/b.txt");
+        let dir_path = Path::new(&dir);
+        assert!(dir_path.join("manifest.json").is_file());
+        let path = dir_path.join("files/a/b.txt");
         assert_eq!(std::fs::read(path).unwrap(), BLOB);
     }
 

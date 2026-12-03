@@ -294,7 +294,8 @@ SHOREBIRD_EXPORT void shorebird_validate_next_boot_patch(void);
 SHOREBIRD_EXPORT char *shorebird_next_boot_patch_path(void);
 
 /**
- * The path to the patched assets directory for the patch that will boot on
+ * The path to the patched assets root directory (`patches/<N>/assets`,
+ * containing `manifest.json` and `files/`) for the patch that will boot on
  * the next run of the app, or NULL if there is no next patch or it carries
  * no patched assets. The caller must free the returned string with
  * `shorebird_free_string`.

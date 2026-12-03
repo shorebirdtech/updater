@@ -496,7 +496,7 @@ impl UpdaterState {
 
     pub fn next_boot_patch_assets_dir(&self) -> Option<PathBuf> {
         let n = self.lifecycle.pointers().next_boot_patch?;
-        self.lifecycle.installed_assets_files_dir(n)
+        self.lifecycle.installed_assets_root(n)
     }
 
     /// Validates that `next_boot_patch` is bootable. On failure, marks

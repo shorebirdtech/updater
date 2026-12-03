@@ -6517,9 +6517,7 @@ mod host_field_tests {
             .unwrap()
             .to_string();
         unsafe { shorebird_free_string(ptr) };
-        assert!(
-            dir.ends_with("patches/1/assets/files") || dir.ends_with(r"patches\1\assets\files")
-        );
+        assert!(dir.ends_with("patches/1/assets") || dir.ends_with(r"patches\1\assets"));
 
         crate::report_launch_start().unwrap();
         super::roll_back_patches_if_needed(vec![1]).unwrap();
@@ -6586,7 +6584,7 @@ mod host_field_tests {
                 super::next_boot_patch_assets_dir()
                     .unwrap()
                     .unwrap()
-                    .join("a/b.txt"),
+                    .join("files/a/b.txt"),
             )
             .unwrap()
         };
