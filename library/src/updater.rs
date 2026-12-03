@@ -534,7 +534,7 @@ pub fn handle_prior_boot_failure_if_necessary() -> Result<(), InitError> {
         }
         state.lifecycle().cleanup_unreferenced_patch_dirs();
 
-        if state.crash_reporting_enabled() {
+        if config.crash_reporting {
             if let Some(record) = crate::crash_reporting::take_pending_crash(&config.storage_dir) {
                 if let Some(report) =
                     crate::network::CreateCrashReportRequest::from_record(config, &record)
@@ -598,8 +598,6 @@ pub fn check_for_downloadable_update(channel: Option<&str>) -> anyhow::Result<bo
 
     let response = request_fn(&url, request)?;
     shorebird_debug!("Patch check response: {:?}", response);
-
-    apply_crash_reporting_setting(response.crash_reporting_enabled);
 
     if let Some(rolled_back_patches) = response.rolled_back_patch_numbers {
         roll_back_patches_if_needed(rolled_back_patches)?;
@@ -777,8 +775,6 @@ fn update_internal(_: &UpdaterLockState, channel: Option<&str>) -> anyhow::Resul
     let response = patch_check_request_fn(&patches_check_url(&config.base_url), request)?;
     shorebird_info!("Patch check response: {:?}", response);
 
-    apply_crash_reporting_setting(response.crash_reporting_enabled);
-
     if let Some(rolled_back_patches) = response.rolled_back_patch_numbers {
         roll_back_patches_if_needed(rolled_back_patches)?;
     }
@@ -856,23 +852,6 @@ fn flush_queued_events() {
     send_queued_events(&flush);
 }
 
-/// Persists `crash_reporting_enabled` from a `PatchCheckResponse` and arms or
-/// disarms pre-opened fd crash capture accordingly.
-fn apply_crash_reporting_setting(enabled: bool) {
-    let storage_dir = match with_config(|config| Ok(config.storage_dir.clone())) {
-        Ok(dir) => dir,
-        Err(_) => return,
-    };
-    if let Err(err) = with_mut_state(|state| state.set_crash_reporting_enabled(enabled)) {
-        shorebird_warn!("Failed to persist crash_reporting_enabled: {:?}", err);
-    }
-    if enabled {
-        crate::crash_reporting::arm(&storage_dir);
-    } else {
-        crate::crash_reporting::disarm(&storage_dir);
-    }
-}
-
 /// The body of [`flush_queued_events`], for a caller already holding
 /// [`EVENT_FLUSH_LOCK`].
 fn send_queued_events(_flush: &std::sync::MutexGuard<'_, ()>) {
@@ -909,12 +888,10 @@ fn send_queued_events(_flush: &std::sync::MutexGuard<'_, ()>) {
 /// enabled, recording its dedup hash on 2xx or dropping it if the server
 /// refuses the payload (400/413/422). Transient failures leave it for retry.
 fn flush_pending_crash_report(config: &UpdateConfig) {
-    let pending = match with_state(|state| {
-        if !state.crash_reporting_enabled() {
-            return Ok(None);
-        }
-        Ok(state.pending_crash_report().cloned())
-    }) {
+    if !config.crash_reporting {
+        return;
+    }
+    let pending = match with_state(|state| Ok(state.pending_crash_report().cloned())) {
         Ok(Some(report)) => report,
         Ok(None) => return,
         Err(err) => {
@@ -2057,7 +2034,7 @@ fn record_launch_success(record: BootToRecord) -> anyhow::Result<()> {
             }
         }
         Ok(!state.copy_events(1).is_empty()
-            || (state.crash_reporting_enabled() && state.pending_crash_report().is_some()))
+            || (config.crash_reporting && state.pending_crash_report().is_some()))
     })?;
 
     // Every launch sends what's queued, so events reach the server even when
@@ -2525,7 +2502,6 @@ patch_verification: bogus_mode
                 ..Default::default()
             }),
             rolled_back_patch_numbers: Some(vec![2]),
-            crash_reporting_enabled: false,
         };
         let check_response_body = serde_json::to_string(&check_response).unwrap();
         let _ = server
@@ -2596,7 +2572,6 @@ patch_verification: bogus_mode
                 ..Default::default()
             }),
             rolled_back_patch_numbers: Some(vec![2]),
-            crash_reporting_enabled: false,
         };
         let check_response_body = serde_json::to_string(&check_response).unwrap();
         let _ = server
@@ -3088,7 +3063,6 @@ patch_verification: bogus_mode
             patch_available: true,
             patch: Some(crate::network::Patch::code(1, "download_url", "hash")),
             rolled_back_patch_numbers: None,
-            crash_reporting_enabled: false,
         };
         let check_response_body = serde_json::to_string(&check_response).unwrap();
         let _ = server
@@ -3134,7 +3108,6 @@ patch_verification: bogus_mode
             patch_available: true,
             patch: Some(Patch::code(patch_number, "download_url", "#")),
             rolled_back_patch_numbers: None,
-            crash_reporting_enabled: false,
         };
         let check_response_body = serde_json::to_string(&check_response).unwrap();
         let _ = server
@@ -3167,7 +3140,6 @@ patch_verification: bogus_mode
             patch_available: false,
             patch: None,
             rolled_back_patch_numbers: None,
-            crash_reporting_enabled: false,
         };
         let _ = server
             .mock("POST", "/api/v1/patches/check")
@@ -3244,7 +3216,6 @@ patch_verification: bogus_mode
                     patch_available: false,
                     patch: None,
                     rolled_back_patch_numbers: None,
-                    crash_reporting_enabled: false,
                 })
             },
             crate::network::UNEXPECTED_DOWNLOAD,
@@ -3346,7 +3317,6 @@ patch_verification: bogus_mode
                 ..Default::default()
             }),
             rolled_back_patch_numbers: None,
-            crash_reporting_enabled: false,
         };
         let check_response_body = serde_json::to_string(&check_response).unwrap();
         let _ = server
@@ -3411,7 +3381,6 @@ patch_verification: bogus_mode
                     patch_available: true,
                     patch: Some(Patch::code(1, "http://example.com/patch/1", "abc123")),
                     rolled_back_patch_numbers: None,
-                    crash_reporting_enabled: false,
                 })
             },
             |_url, dest: &Path, _resume_from: u64| {
@@ -3514,7 +3483,6 @@ patch_verification: bogus_mode
                         asset_manifest: None,
                     }),
                     rolled_back_patch_numbers: None,
-                    crash_reporting_enabled: false,
                 })
             },
             |_url, dest: &Path, _resume_from: u64| {
@@ -3952,7 +3920,6 @@ patch_verification: bogus_mode
                 ..Default::default()
             }),
             rolled_back_patch_numbers: None,
-            crash_reporting_enabled: false,
         };
         let check_response_body = serde_json::to_string(&check_response).unwrap();
         let _ = server
@@ -4016,7 +3983,6 @@ patch_verification: bogus_mode
                 ..Default::default()
             }),
             rolled_back_patch_numbers: None,
-            crash_reporting_enabled: false,
         };
         let check_response_body = serde_json::to_string(&check_response).unwrap();
         let _ = server
@@ -4101,7 +4067,6 @@ patch_verification: bogus_mode
                 ..Default::default()
             }),
             rolled_back_patch_numbers: None,
-            crash_reporting_enabled: false,
         };
         let check_response_body = serde_json::to_string(&check_response).unwrap();
         let _ = server
@@ -4174,7 +4139,6 @@ patch_verification: bogus_mode
                         patch_available: false,
                         patch: None,
                         rolled_back_patch_numbers: None,
-                        crash_reporting_enabled: false,
                     });
                 }
 
@@ -4255,7 +4219,6 @@ mod rollback_tests {
                 ..Default::default()
             }),
             rolled_back_patch_numbers: Some(vec![3, 2]),
-            crash_reporting_enabled: false,
         };
         let check_response_body = serde_json::to_string(&check_response).unwrap();
         let _ = server
@@ -4322,7 +4285,6 @@ mod rollback_tests {
             patch_available: false,
             patch: None,
             rolled_back_patch_numbers: Some(vec![]),
-            crash_reporting_enabled: false,
         };
         let check_response_body = serde_json::to_string(&check_response).unwrap();
         let _ = server
@@ -4362,7 +4324,6 @@ mod rollback_tests {
             patch_available: false,
             patch: None,
             rolled_back_patch_numbers: Some(vec![1]),
-            crash_reporting_enabled: false,
         };
         let check_response_body = serde_json::to_string(&check_response).unwrap();
         let _ = server
@@ -4411,7 +4372,6 @@ mod rollback_tests {
                 ..Default::default()
             }),
             rolled_back_patch_numbers: Some(vec![2]),
-            crash_reporting_enabled: false,
         };
         let check_response_body = serde_json::to_string(&check_response).unwrap();
         let _ = server
@@ -4490,7 +4450,6 @@ mod check_for_downloadable_update_tests {
             patch_available: available_patch_number.is_some(),
             patch: available_patch_number.map(|number| Patch::code(number, "download_url", "#")),
             rolled_back_patch_numbers,
-            crash_reporting_enabled: false,
         };
         let check_response_body = serde_json::to_string(&check_response).unwrap();
         let _ = server
@@ -5081,11 +5040,14 @@ mod state_recovery_tests {
     fn crash_reporting_disarms_while_launch_paused_and_rearms_on_resume() -> Result<()> {
         for with_patch in [false, true] {
             let tmp_dir = TempDir::new().unwrap();
-            init_for_testing(&tmp_dir, None);
+            crate::updater::tests::init_for_testing_with_yaml(
+                &tmp_dir,
+                None,
+                "\ncrash_reporting: true",
+            );
             if with_patch {
                 install_fake_patch(1)?;
             }
-            crate::updater::apply_crash_reporting_setting(true);
             assert!(crate::crash_reporting::is_armed());
 
             report_launch_start()?;
@@ -5125,27 +5087,19 @@ mod state_recovery_tests {
         Ok(())
     }
 
-    /// Enabling or disabling crash reporting via patch check while launch is
-    /// paused persists the setting without arming until launch resumes.
+    /// When crash_reporting is omitted (default false), pause/resume leaves
+    /// crash capture disarmed.
     #[serial]
     #[test]
-    fn crash_reporting_patch_check_while_paused_gates_arming_until_resume() -> Result<()> {
+    fn crash_reporting_disabled_stays_disarmed_across_pause_and_resume() -> Result<()> {
         let tmp_dir = TempDir::new().unwrap();
         init_for_testing(&tmp_dir, None);
         assert!(!crate::crash_reporting::is_armed());
 
         report_launch_start()?;
         crate::report_launch_paused()?;
-        crate::updater::apply_crash_reporting_setting(true);
         assert!(!crate::crash_reporting::is_armed());
-        assert!(with_state(|s| Ok(s.crash_reporting_enabled()))?);
 
-        crate::report_launch_resumed()?;
-        assert!(crate::crash_reporting::is_armed());
-
-        crate::report_launch_paused()?;
-        assert!(!crate::crash_reporting::is_armed());
-        crate::updater::apply_crash_reporting_setting(false);
         crate::report_launch_resumed()?;
         assert!(!crate::crash_reporting::is_armed());
         Ok(())
@@ -5255,7 +5209,6 @@ mod download_validation_tests {
                     patch_available: true,
                     patch: Some(Patch::code(1, "http://example.com/patch/1", "abc123")),
                     rolled_back_patch_numbers: None,
-                    crash_reporting_enabled: false,
                 })
             },
             |_url, _dest: &Path, _resume_from: u64| {
@@ -5298,7 +5251,6 @@ mod download_validation_tests {
                     patch_available: true,
                     patch: Some(Patch::code(1, "http://example.com/patch/1", "abc123")),
                     rolled_back_patch_numbers: None,
-                    crash_reporting_enabled: false,
                 })
             },
             |_url, dest: &Path, _resume_from: u64| {
@@ -5342,7 +5294,6 @@ mod download_validation_tests {
                     patch_available: true,
                     patch: Some(Patch::code(1, "http://example.com/patch/1", "abc123")),
                     rolled_back_patch_numbers: None,
-                    crash_reporting_enabled: false,
                 })
             },
             |_url, dest: &Path, _resume_from: u64| {
@@ -5381,7 +5332,6 @@ mod download_validation_tests {
                     patch_available: true,
                     patch: None, // Server says available but doesn't provide patch.
                     rolled_back_patch_numbers: None,
-                    crash_reporting_enabled: false,
                 })
             },
             |_url, _dest: &Path, _resume_from: u64| {
@@ -5468,7 +5418,6 @@ mod rollback_unit_tests {
                     patch_available: false,
                     patch: None,
                     rolled_back_patch_numbers: Some(vec![99]),
-                    crash_reporting_enabled: false,
                 })
             },
             UNEXPECTED_DOWNLOAD,
@@ -5512,7 +5461,6 @@ mod rollback_unit_tests {
                     patch: None,
                     // Roll back both patches.
                     rolled_back_patch_numbers: Some(vec![1, 2]),
-                    crash_reporting_enabled: false,
                 })
             },
             UNEXPECTED_DOWNLOAD,
@@ -5566,7 +5514,6 @@ mod resume_edge_case_tests {
                     patch_available: true,
                     patch: Some(Patch::code(1, "http://example.com/patch/1", PATCH_HASH)),
                     rolled_back_patch_numbers: None,
-                    crash_reporting_enabled: false,
                 })
             },
             download_fn,
@@ -5854,7 +5801,6 @@ mod resume_edge_case_tests {
                         PATCH_HASH,
                     )),
                     rolled_back_patch_numbers: None,
-                    crash_reporting_enabled: false,
                 })
             },
             crate::network::UNEXPECTED_DOWNLOAD,
@@ -5893,7 +5839,6 @@ mod multi_engine_tests {
                     patch_available: false,
                     patch: None,
                     rolled_back_patch_numbers: None,
-                    crash_reporting_enabled: false,
                 })
             },
             UNEXPECTED_DOWNLOAD,
@@ -6130,7 +6075,6 @@ mod patch_check_current_patch_number_tests {
                     patch_available: false,
                     patch: None,
                     rolled_back_patch_numbers: None,
-                    crash_reporting_enabled: false,
                 })
             },
             // No update is offered, so no download; booting patch 1

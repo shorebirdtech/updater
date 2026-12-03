@@ -26,6 +26,8 @@ pub struct YamlConfig {
     pub base_url: Option<String>,
     /// Update behavior. Defaults to true if not set.
     pub auto_update: Option<bool>,
+    /// Whether to capture and upload crash reports. Defaults to false if not set.
+    pub crash_reporting: Option<bool>,
     /// Base64-encoded public key for verifying patch hash signatures.
     pub patch_public_key: Option<String>,
     /// When to verify patch signatures. Defaults to "install_only" (verify at install time).
@@ -81,6 +83,7 @@ impl YamlConfig {
         let mut channel: Option<String> = None;
         let mut base_url: Option<String> = None;
         let mut auto_update: Option<bool> = None;
+        let mut crash_reporting: Option<bool> = None;
         let mut patch_public_key: Option<String> = None;
         let mut patch_verification: Option<PatchVerificationMode> = None;
         let mut release_version: Option<String> = None;
@@ -107,6 +110,11 @@ impl YamlConfig {
                         Some(value.parse::<bool>().map_err(|e| {
                             format!("invalid value for auto_update: '{value}': {e}")
                         })?);
+                }
+                "crash_reporting" => {
+                    crash_reporting = Some(value.parse::<bool>().map_err(|e| {
+                        format!("invalid value for crash_reporting: '{value}': {e}")
+                    })?);
                 }
                 "patch_public_key" => patch_public_key = Some(value.to_string()),
                 "release_version" => {
@@ -137,6 +145,7 @@ impl YamlConfig {
             channel,
             base_url,
             auto_update,
+            crash_reporting,
             patch_public_key,
             patch_verification,
             release_version,
@@ -359,5 +368,31 @@ patch_verification: unknown_mode
             let err = result.expect_err(value);
             assert!(err.contains("release_version"), "{value}: {err}");
         }
+    }
+
+    #[test]
+    fn crash_reporting_defaults_to_none() {
+        let config = YamlConfig::from_yaml("app_id: test_app\n").unwrap();
+        assert_eq!(config.crash_reporting, None);
+    }
+
+    #[test]
+    fn parses_crash_reporting_booleans() {
+        for (yaml, expected) in [
+            ("crash_reporting: true", true),
+            ("crash_reporting: false", false),
+            ("crash_reporting: \"true\"", true),
+            ("crash_reporting: 'false'", false),
+        ] {
+            let config = YamlConfig::from_yaml(&format!("app_id: test_app\n{yaml}\n")).unwrap();
+            assert_eq!(config.crash_reporting, Some(expected), "{yaml}");
+        }
+    }
+
+    #[test]
+    fn invalid_crash_reporting_is_error() {
+        let result = YamlConfig::from_yaml("app_id: test_app\ncrash_reporting: maybe\n");
+        let err = result.unwrap_err();
+        assert!(err.contains("crash_reporting"), "{err}");
     }
 }

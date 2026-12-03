@@ -739,10 +739,6 @@ pub struct PatchCheckResponse {
     /// uninstalled from the device and not booted from.
     #[serde(default)]
     pub rolled_back_patch_numbers: Option<Vec<usize>>,
-
-    /// Whether crash reporting is opted in for this app. Defaults to false.
-    #[serde(default)]
-    pub crash_reporting_enabled: bool,
 }
 
 impl PatchCheckResponse {
@@ -1646,15 +1642,13 @@ mod tests {
     }
 
     #[test]
-    fn patch_check_response_crash_reporting_enabled_defaults_false() {
-        let omitted: PatchCheckResponse =
-            serde_json::from_str(r#"{"patch_available": false}"#).unwrap();
-        assert!(!omitted.crash_reporting_enabled);
-
-        let enabled: PatchCheckResponse =
+    fn patch_check_response_ignores_legacy_crash_reporting_enabled() {
+        let response: PatchCheckResponse =
             serde_json::from_str(r#"{"patch_available": false, "crash_reporting_enabled": true}"#)
                 .unwrap();
-        assert!(enabled.crash_reporting_enabled);
+        assert!(!response.patch_available);
+        assert_eq!(response.patch, None);
+        assert_eq!(response.rolled_back_patch_numbers, None);
     }
 
     #[test]
@@ -1705,6 +1699,7 @@ mod tests {
             storage_dir: std::path::PathBuf::new(),
             download_dir: std::path::PathBuf::new(),
             auto_update: true,
+            crash_reporting: false,
             channel: "stable".to_string(),
             app_id: "17a28ec1-00cf-452d-bdf9-dbb9acb78600".to_string(),
             release_version: "1.0.0+1".to_string(),

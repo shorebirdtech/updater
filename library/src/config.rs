@@ -128,6 +128,7 @@ pub struct UpdateConfig {
     pub storage_dir: PathBuf,
     pub download_dir: PathBuf,
     pub auto_update: bool,
+    pub crash_reporting: bool,
     pub channel: String,
     pub app_id: String,
     /// The release this build belongs to: the version baked into
@@ -186,6 +187,7 @@ pub fn set_config(
                 .unwrap_or(DEFAULT_CHANNEL)
                 .to_owned(),
             auto_update: yaml.auto_update.unwrap_or(true),
+            crash_reporting: yaml.crash_reporting.unwrap_or(false),
             app_id: yaml.app_id.to_string(),
             release_version: yaml
                 .release_version
@@ -270,6 +272,7 @@ mod tests {
             app_id: "fake_app_id".to_string(),
             channel: Some("fake_channel".to_string()),
             auto_update: Some(true),
+            crash_reporting: None,
             base_url: Some("fake_base_url".to_string()),
             patch_public_key: None,
             patch_verification: None,
@@ -297,6 +300,7 @@ mod tests {
                 app_id: "fake_app_id".to_string(),
                 channel: Some("fake_channel".to_string()),
                 auto_update: Some(true),
+                crash_reporting: Some(true),
                 base_url: Some("fake_base_url".to_string()),
                 patch_public_key: Some("patch_public_key".to_string()),
                 patch_verification: None,
@@ -312,6 +316,7 @@ mod tests {
             PathBuf::from("/").join("code_cache").join("downloads")
         );
         assert!(config.auto_update);
+        assert!(config.crash_reporting);
         assert_eq!(config.channel, "fake_channel");
         assert_eq!(config.app_id, "fake_app_id");
         assert_eq!(config.release_version, "1.0.0");
@@ -396,6 +401,7 @@ mod tests {
         assert_eq!(config.release_version, "module-7");
         assert_eq!(config.host_version, "1.0.0");
         assert_eq!(config.reported_host_version(), Some("1.0.0".to_string()));
+        assert!(!config.crash_reporting);
         Ok(())
     }
 }

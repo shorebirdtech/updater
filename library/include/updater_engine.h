@@ -397,8 +397,8 @@ void shorebird_report_launch_failure_for_patch(uintptr_t patch_number);
 
 /**
  * Returns whether crash reporting is currently armed for this process.
- * Armed during `shorebird_init` or after a patch check only when the app has
- * opted in (`crash_reporting_enabled` defaults to false).
+ * Armed during `shorebird_init` only when `crash_reporting: true` is set in
+ * `shorebird.yaml` (defaults to false).
  */
 SHOREBIRD_EXPORT bool shorebird_is_crash_reporting_enabled(void);
 
