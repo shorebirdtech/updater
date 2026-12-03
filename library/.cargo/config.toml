@@ -1,3 +1,9 @@
 # The Flutter engine builds with static crt runtime so we need to too to match.
 [target.'cfg(all(windows, target_env = "msvc"))']
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# Build aws-lc (rustls' crypto, see Cargo.toml) from its vendored source.
+# Otherwise aws-lc-sys links an AWS-LC it finds installed on the build machine
+# (OPENSSL_DIR, pkg-config), and the engine could depend on a host libcrypto.
+[env]
+AWS_LC_SYS_USE_SYSTEM = "0"

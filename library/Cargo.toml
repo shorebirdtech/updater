@@ -69,10 +69,22 @@ simple_logger = "5.0.0"
 # ureq, a synchronous client with no async runtime, on rustls, checking
 # certificates with the platform's verifier. No gzip: the updater checks
 # downloads against Content-Length.
+#
+# rustls runs on aws-lc-rs rather than ureq's default ring: ring has no
+# ML-KEM, so it can't offer the hybrid X25519MLKEM768 key exchange that our
+# servers accept. aws-lc-rs offers it first (`prefer-post-quantum`), and
+# falls back to X25519 with a server that doesn't. http.rs hands ureq the
+# provider.
 [target.'cfg(not(any(target_os = "ios", target_os = "macos", target_os = "android")))'.dependencies]
 ureq = { version = "3", default-features = false, features = [
-    "rustls",
+    "rustls-no-provider",
+    "rustls-webpki-roots",
     "platform-verifier",
+] }
+rustls = { version = "0.23.46", default-features = false, features = [
+    "aws_lc_rs",
+    "prefer-post-quantum",
+    "std",
 ] }
 
 [dev-dependencies]
@@ -80,8 +92,14 @@ ureq = { version = "3", default-features = false, features = [
 # `http::ureq_send`, which the unit tests run on every host.
 ring = "0.17.8"
 ureq = { version = "3", default-features = false, features = [
-    "rustls",
+    "rustls-no-provider",
+    "rustls-webpki-roots",
     "platform-verifier",
+] }
+rustls = { version = "0.23.46", default-features = false, features = [
+    "aws_lc_rs",
+    "prefer-post-quantum",
+    "std",
 ] }
 mockall = "0.15.0"
 mockito = "1.2.0"
