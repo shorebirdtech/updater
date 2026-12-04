@@ -1330,19 +1330,22 @@ fn reselect_installed_patch(
         patch.asset_manifest.as_ref().map(|m| m.hash.as_str()),
     );
     if !matches_offer {
-        let running = with_state(|state| Ok(state.running_patch().map(|p| p.number)))?;
-        if running == Some(patch.number) {
-            anyhow::bail!(
-                "Installed patch {} does not match the offered patch or could not be \
-                read, and it is the running patch, so it was left in place.",
+        // One lock for the check and the uninstall, so no engine can start
+        // running the patch in between.
+        with_mut_state(|state| {
+            if state.running_patch().map(|p| p.number) == Some(patch.number) {
+                anyhow::bail!(
+                    "Installed patch {} does not match the offered patch or could not be \
+                    read, and it is the running patch, so it was left in place.",
+                    patch.number
+                );
+            }
+            shorebird_info!(
+                "Installed patch {} does not match the offered patch; downloading it again.",
                 patch.number
             );
-        }
-        shorebird_info!(
-            "Installed patch {} does not match the offered patch; downloading it again.",
-            patch.number
-        );
-        with_mut_state(|state| state.uninstall_patch(patch.number))?;
+            state.uninstall_patch(patch.number)
+        })?;
         return download_and_install_patch(config, patch, DownloadAction::Fresh);
     }
 
@@ -6790,6 +6793,17 @@ mod host_field_tests {
         assert_eq!(super::update(None).unwrap(), UpdateStatus::UpdateInstalled);
         assert_eq!(*GETS.lock().unwrap(), vec!["http://c/2/m"]);
         assert_eq!(asset(), BLOB);
+
+        // Offered under another manifest hash, patch 1's installed manifest
+        // doesn't match; it is the running patch, so it is left in place
+        // and nothing is fetched.
+        set_offer(1, "", M3H, "");
+        assert!(super::update(None).is_err());
+        assert!(GETS.lock().unwrap().is_empty());
+        assert!(super::next_boot_patch_assets_dir()
+            .unwrap()
+            .unwrap()
+            .ends_with(std::path::Path::new("patches/2/assets")));
 
         // Patch 1, the booted fallback, offered again over the never-booted 2
         // is made next boot from disk: its manifest hashes to the offer, so

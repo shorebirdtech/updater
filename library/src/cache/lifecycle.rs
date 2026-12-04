@@ -997,7 +997,7 @@ impl PatchLifecycle {
     }
 
     /// Walks `state_root/patches/` and runs [`cleanup`] on every patch
-    /// with number < `n`. State-aware per-patch: Bad tombstones
+    /// with number < `n`, except `next_boot_patch`. State-aware per-patch: Bad tombstones
     /// survive, everything else is forgotten. Anything in `patches/`
     /// whose name doesn't parse as a patch number is unrecognized
     /// garbage (we own the directory) and gets removed wholesale.
@@ -1011,12 +1011,16 @@ impl PatchLifecycle {
     /// Best-effort — errors are logged so a single bad entry can't
     /// block the cleanup of others.
     fn cleanup_older_than(&self, n: usize) {
+        // A lower patch made next boot while `n` was booting (a device that
+        // switched to a track whose latest patch is lower) is kept: it is
+        // what the app asked to boot next.
+        let next_boot = self.pointers.next_boot_patch;
         if let Ok(entries) = std::fs::read_dir(self.patches_root()) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 let name_string = entry.file_name().to_string_lossy().into_owned();
                 match name_string.parse::<usize>() {
-                    Ok(num) if num < n => {
+                    Ok(num) if num < n && Some(num) != next_boot => {
                         if let Err(e) = self.cleanup(num) {
                             shorebird_error!("cleanup({}) failed: {:?}", num, e);
                         }
@@ -1977,6 +1981,30 @@ mod tests {
         assert!(!dl1.exists(), "stale download for older patch removed");
         // Booted patch survives.
         assert!(lifecycle.patch_dir(3).exists());
+    }
+
+    #[test]
+    fn record_boot_success_keeps_a_lower_next_boot_patch() {
+        // Patch 2 is booting when patch 1 is made next boot again; 2's boot
+        // success must not delete the patch that boots next.
+        let (_tmp, mut lifecycle) = fixture();
+        install_state(&lifecycle, 1, 100);
+        install_state(&lifecycle, 2, 100);
+        std::fs::create_dir_all(lifecycle.installed_artifact_path(1).parent().unwrap()).unwrap();
+        std::fs::write(lifecycle.installed_artifact_path(1), b"x").unwrap();
+        lifecycle.promote_to_next_boot(2, None).unwrap();
+        lifecycle.record_boot_start(2).unwrap();
+        lifecycle.promote_to_next_boot(1, None).unwrap();
+
+        assert_eq!(lifecycle.record_boot_success().unwrap(), Some(2));
+
+        assert_eq!(lifecycle.pointers().next_boot_patch, Some(1));
+        assert_eq!(lifecycle.pointers().last_booted_patch, Some(2));
+        assert!(matches!(
+            lifecycle.read_state(1),
+            Some(PatchState::Installed { .. })
+        ));
+        assert!(lifecycle.installed_artifact_path(1).exists());
     }
 
     #[test]

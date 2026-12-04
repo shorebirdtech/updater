@@ -128,8 +128,8 @@ words:
   - swiftpm
   - symbolication
   - tombstoned
-  - ucontext
   - tombstoning
+  - ucontext
   - ureq
   - unbootable
   - unbooted
