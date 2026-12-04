@@ -1,0 +1,143 @@
+{
+  "description": "A device that moved from patch 2 to patch 1 (a track whose latest patch is lower) and is offered 2 again makes the installed 2 next boot from disk: check is true, update installs it with no download and no download event.",
+  "files": {
+    "storage/state.json": {
+      "json": {
+        "client_id": "00000000-0000-4000-8000-000000000001",
+        "release_version": "1.0.0+1",
+        "queued_events": []
+      }
+    },
+    "storage/pointers.json": {
+      "json": {
+        "next_boot_patch": 1,
+        "last_booted_patch": 1,
+        "currently_booting_patch": null,
+        "boot_started_at": null
+      }
+    },
+    "storage/patches/1/state.json": {
+      "json": {
+        "kind": "Installed",
+        "signature": null,
+        "size": 5
+      }
+    },
+    "storage/patches/1/dlc.vmcode": {
+      "text": "hello"
+    },
+    "storage/patches/2/state.json": {
+      "json": {
+        "kind": "Installed",
+        "signature": null,
+        "size": 5
+      }
+    },
+    "storage/patches/2/dlc.vmcode": {
+      "text": "world"
+    }
+  },
+  "steps": [
+    {
+      "call": "init",
+      "expect": true
+    },
+    {
+      "call": "report_launch_start"
+    },
+    {
+      "call": "report_launch_success"
+    },
+    {
+      "call": "check_for_downloadable_update",
+      "http": [
+        {
+          "request": {
+            "method": "POST",
+            "path": "/api/v1/patches/check",
+            "json": {
+              "app_id": "fixture-app-id",
+              "channel": "stable",
+              "release_version": "1.0.0+1",
+              "platform": "<platform>",
+              "arch": "<arch>",
+              "client_id": "00000000-0000-4000-8000-000000000001",
+              "current_patch_number": 1
+            }
+          },
+          "response": {
+            "status": 200,
+            "json": {
+              "patch_available": true,
+              "patch": {
+                "number": 2,
+                "hash": "486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7",
+                "download_url": "{{server}}/patches/2.bin"
+              }
+            }
+          }
+        }
+      ],
+      "expect": true
+    },
+    {
+      "call": "update",
+      "http": [
+        {
+          "request": {
+            "method": "POST",
+            "path": "/api/v1/patches/check",
+            "json": {
+              "app_id": "fixture-app-id",
+              "channel": "stable",
+              "release_version": "1.0.0+1",
+              "platform": "<platform>",
+              "arch": "<arch>",
+              "client_id": "00000000-0000-4000-8000-000000000001",
+              "current_patch_number": 1
+            }
+          },
+          "response": {
+            "status": 200,
+            "json": {
+              "patch_available": true,
+              "patch": {
+                "number": 2,
+                "hash": "486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7",
+                "download_url": "{{server}}/patches/2.bin"
+              }
+            }
+          }
+        }
+      ],
+      "expect": {
+        "status": 1,
+        "message": "Update installed"
+      },
+      "expect_files": {
+        "storage/patches/1/dlc.vmcode": {
+          "text": "hello"
+        },
+        "storage/patches/2/dlc.vmcode": {
+          "text": "world"
+        },
+        "storage/pointers.json": {
+          "json": {
+            "next_boot_patch": 2,
+            "last_booted_patch": 1,
+            "currently_booting_patch": null,
+            "boot_started_at": null
+          }
+        }
+      }
+    },
+    {
+      "call": "next_boot_patch_number",
+      "expect": 2
+    },
+    {
+      "call": "current_boot_patch_number",
+      "expect": 1
+    }
+  ]
+}
