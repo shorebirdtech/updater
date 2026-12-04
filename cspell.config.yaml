@@ -91,6 +91,7 @@ words:
   - repr
   - reqwest
   - RESETHAND
+  - reselects
   - retryability
   - rlib
   - roundtrips
@@ -128,6 +129,7 @@ words:
   - symbolication
   - tombstoned
   - ucontext
+  - tombstoning
   - ureq
   - unbootable
   - unbooted
