@@ -19,6 +19,19 @@ The Dart package and the Rust library in the engine ship independently, in eithe
 - Status codes are append-only, never renumbered. Add only error codes: old Dart treats any code outside its success allowlist as failure. `SHOREBIRD_UPDATE_IN_PROGRESS` (4) is the one existing exception.
 - Failure categories stay internal until a structured-result symbol exposes them; see `FailureCategory` in `library/src/updater.rs` and `NetworkError` in `library/src/network.rs`.
 
+## In the engine
+
+- The engine (shorebirdtech/flutter, 3.41.7 and later) builds libupdater from GN: `engine/src/flutter/shell/common/shorebird/build_rust_updater.gni`, using the NDK directly. Engines built without `SHOREBIRD_PLATFORM_SUPPORTED` (`common/config.gni`) link no libupdater and use a `NoOpUpdater`.
+- Arm64 iOS simulator engines build `aarch64-apple-ios-sim`, so CI clippies that target too.
+- `shorebird_code_push` (every published version) calls `shorebird_current_boot_patch_number` in its constructor and goes no-op if the symbol is missing, so an engine without libupdater behaves like stock Flutter.
+
+## Patch downloads
+
+- Patches are zstd/bidiff, never zip. The only zip reading is `library/src/android.rs` opening the OS-installed APK to find `libapp.so`; it never extracts, so zip-extraction advisories don't reach the updater.
+- `cdn.shorebird.cloud` is Cloudflare in front of GCS. It serves patch files as stored, never with `Content-Encoding`, so gzip can't skew resume offsets.
+- A `Range` request gets `206` with `Content-Range`; an occasional `200` makes the updater start the file fresh. An interrupted download resumes on the next launch.
+- `HEAD` on the CDN returns `405`; probe it with `curl -sS -D - -o /dev/null <url>`.
+
 ## Landing a PR
 
 Land with `--admin` once, at the head commit:
