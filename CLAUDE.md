@@ -21,16 +21,16 @@ The Dart package and the Rust library in the engine ship independently, in eithe
 
 ## In the engine
 
-- The engine (shorebirdtech/flutter, 3.41.7 and later) builds libupdater from GN: `engine/src/flutter/shell/common/shorebird/build_rust_updater.gni`, using the NDK directly. Engines built without `SHOREBIRD_PLATFORM_SUPPORTED` (`common/config.gni`) link no libupdater and use a `NoOpUpdater`.
+- The engine (shorebirdtech/flutter, 3.41.7 and later) builds libupdater from GN: `engine/src/flutter/shell/common/shorebird/build_rust_updater.gni`, using the NDK directly. Two settings, kept in sync by hand, leave it out: `shorebird_updater_supported` there decides whether libupdater links, and `SHOREBIRD_PLATFORM_SUPPORTED` (`common/config.gni`) picks `NoOpUpdater` over the real one. On `shorebird/dev` debug engines leave it out; released lines may still link it into debug engines.
 - Arm64 iOS simulator engines build `aarch64-apple-ios-sim`, so CI runs clippy on that target too.
-- `shorebird_code_push` (every published version) calls `shorebird_current_boot_patch_number` in its constructor and goes no-op if the symbol is missing, so an engine without libupdater behaves like stock Flutter.
+- Without libupdater, `shorebird_code_push` behaves like stock Flutter: 1.0.0 and later call `shorebird_current_boot_patch_number` in the constructor and go no-op on any error; 0.1.x catches the failure on each call.
 
 ## Patch downloads
 
-- Patches are zstd/bidiff, never zip. The only zip reading is `library/src/android.rs` opening the OS-installed APK to find `libapp.so`; it never extracts, so zip-extraction advisories don't reach the updater.
-- `cdn.shorebird.cloud` is Cloudflare in front of GCS. It serves patch files as stored, never with `Content-Encoding`, so gzip can't skew resume offsets.
-- A `Range` request gets `206` with `Content-Range`; an occasional `200` makes the updater start the file fresh. An interrupted download resumes on the next launch.
-- `HEAD` on the CDN returns `405`; probe it with `curl -sS -D - -o /dev/null <url>`.
+- Patches are zstd/bipatch, never zip. The only zip reading is `library/src/android.rs`: it parses the OS-installed, signed APK and maps `libapp.so` (or inflates it in memory if compressed), never writing entries to disk. Zip path-traversal advisories don't reach it; parsing or inflating ones could, on that trusted input.
+- The updater sends `Accept-Encoding: identity` and builds its HTTP client without gzip, so resume offsets are always raw bytes. `cdn.shorebird.cloud` serves patch files as stored, too.
+- A `Range` request gets `206` with `Content-Range` and appends; any `200` makes the updater start the file fresh. An interrupted download resumes on the next download attempt.
+- `HEAD` on the CDN returns `405`; probe it by hand with `curl -sS -D - -o /dev/null <url>`.
 
 ## Landing a PR
 
