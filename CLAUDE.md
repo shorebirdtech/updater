@@ -22,7 +22,7 @@ The Dart package and the Rust library in the engine ship independently, in eithe
 ## In the engine
 
 - The engine (shorebirdtech/flutter, 3.41.7 and later) builds libupdater from GN: `engine/src/flutter/shell/common/shorebird/build_rust_updater.gni`, using the NDK directly. Engines built without `SHOREBIRD_PLATFORM_SUPPORTED` (`common/config.gni`) link no libupdater and use a `NoOpUpdater`.
-- Arm64 iOS simulator engines build `aarch64-apple-ios-sim`, so CI clippies that target too.
+- Arm64 iOS simulator engines build `aarch64-apple-ios-sim`, so CI runs clippy on that target too.
 - `shorebird_code_push` (every published version) calls `shorebird_current_boot_patch_number` in its constructor and goes no-op if the symbol is missing, so an engine without libupdater behaves like stock Flutter.
 
 ## Patch downloads
