@@ -32,6 +32,11 @@ The Dart package and the Rust library in the engine ship independently, in eithe
 - A `Range` request gets `206` with `Content-Range` and appends; any `200` makes the updater start the file fresh. An interrupted download resumes on the next download attempt.
 - `HEAD` on the CDN returns `405`; probe it by hand with `curl -sS -D - -o /dev/null <url>`.
 
+## HTTP
+
+- iOS, macOS and Android send requests through the engine's client, on the platform's HTTP stack; every other target uses `ureq` on rustls (`library/src/http.rs`).
+- Don't write a Shorebird-owned HTTP client or response parser; use the platform's stack or a widely used, fuzzed library. A device-installed root (an MDM profile, a TLS-inspecting proxy) or a wrongly issued certificate gets past TLS, so the parser sees untrusted bytes before any patch hash or signature check.
+
 ## Landing a PR
 
 Land with `--admin` once, at the head commit:

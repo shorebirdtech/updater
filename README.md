@@ -29,9 +29,10 @@ a [README.md](library/README.md) in that directory explaining the design.
 
 ## Developing
 
-It's best to edit this repository from within an engine checkout. See
-[BUILDING_ENGINE.md](BUILDING_ENGINE.md) for instructions on how to set up an
-engine checkout.
+It's best to edit this repository from within an engine checkout: a
+`gclient` checkout of [shorebirdtech/flutter](https://github.com/shorebirdtech/flutter),
+whose `DEPS` pins this repo (`updater_rev`) at
+`engine/src/flutter/third_party/updater`.
 
 The workflow I use involves 2 to 3 VSC windows:
 
@@ -40,28 +41,26 @@ The workflow I use involves 2 to 3 VSC windows:
 In that terminal I:
 
 ```
-cd third_party/updater
+cd flutter/third_party/updater
 ```
 
 2. To build the updater as part of the engine:
 
 ```
-cargo ndk --target aarch64-linux-android build --release && \
-    ninja -C ../../out/android_release_arm64 && say "done"
+ninja -C ../../../out/android_release_arm64 && say "done"
 ```
 
-The cargo part _should not_ be needed, but I haven't yet done the work to
-integrate the Rust code into the gn files for the Flutter engine yet.
+GN builds the updater as part of the engine
+(`engine/src/flutter/shell/common/shorebird/build_rust_updater.gni`, in
+engines from Flutter 3.41.7), so no separate `cargo` step is needed.
 
 I add `say "done"` to the end as linking can take several minutes for release
 Android builds.
 
-3.  In a second window, I open `code third_party/updater`. I do this because
+3.  In a second window, I open `code flutter/third_party/updater`. I do this because
     otherwise the `rust_analyzer` can't seem to find the rust code. We could
     fix this by adding the directory to the VSC workspace, but I'm not sure
-    where we would put the workspace file in the first place. `src` is actually
-    `shorebirdtech/buildroot` and is controlled via `gclient` by
-    `shorebirdtech/engine/DEPS`.
+    where we would put the workspace file in the first place.
 
 4.  In a third window I open my test app. e.g.:
 
@@ -76,8 +75,8 @@ code .
 5. To run the test app with my local engine I use:
 
 ```
-shorebird run --local-engine-src-path $HOME/Documents/GitHub/engine/src \
-    --local-engine android_release_arm64
+shorebird run --local-engine-src-path <flutter checkout>/engine/src \
+    --local-engine android_release_arm64 --local-engine-host host_release
 ```
 
 You may also need to build `out/host_release` once as `flutter build` looks for
