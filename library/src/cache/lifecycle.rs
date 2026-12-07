@@ -504,12 +504,13 @@ impl PatchLifecycle {
                 url: prior_url,
                 hash: prior_hash,
                 signature: prior_sig,
-                ..
+                size,
             }) if same_offer(&prior_url, &prior_hash, prior_sig.as_deref()) => {
-                if download_path.exists() {
-                    DownloadAction::Complete
-                } else {
-                    DownloadAction::Fresh
+                // A file cut short after `Downloaded` was recorded would
+                // fail install's hash check and tombstone a good patch.
+                match std::fs::metadata(&download_path) {
+                    Ok(meta) if meta.len() == size => DownloadAction::Complete,
+                    _ => DownloadAction::Fresh,
                 }
             }
             Some(PatchState::Downloaded { .. }) => DownloadAction::Fresh,
@@ -1639,6 +1640,29 @@ mod tests {
                 },
             )
             .unwrap();
+        assert_eq!(
+            lifecycle.decide_start(1, "u", "h", None),
+            DownloadAction::Fresh
+        );
+    }
+
+    #[test]
+    fn decide_start_downloaded_with_truncated_file_starts_fresh() {
+        let (_tmp, lifecycle) = fixture();
+        lifecycle
+            .write_state(
+                1,
+                &PatchState::Downloaded {
+                    url: "u".into(),
+                    hash: "h".into(),
+                    signature: None,
+                    size: 1000,
+                },
+            )
+            .unwrap();
+        let dl = lifecycle.download_artifact_path(1);
+        std::fs::create_dir_all(dl.parent().unwrap()).unwrap();
+        std::fs::write(&dl, vec![0u8; 400]).unwrap();
         assert_eq!(
             lifecycle.decide_start(1, "u", "h", None),
             DownloadAction::Fresh
