@@ -1978,6 +1978,9 @@ pub fn running_patch() -> anyhow::Result<Option<PatchInfo>> {
 
 pub fn report_launch_start() -> anyhow::Result<()> {
     shorebird_info!("Reporting launch start.");
+    // The engine has loaded the release snapshot by now, so the crash
+    // handler can find it.
+    crate::crash_reporting::refresh_images();
 
     with_mut_state(|state| {
         let next_boot_patch = state.next_boot_patch();
@@ -2189,6 +2192,7 @@ fn is_running_patch(report: &str, loaded: Option<usize>) -> bool {
 /// whatever `next_boot_patch` says by now.
 pub fn report_launch_start_for_patch(loaded: Option<usize>) -> anyhow::Result<()> {
     shorebird_info!("Reporting launch start for patch {:?}.", loaded);
+    crate::crash_reporting::refresh_images();
     with_mut_state(|state| {
         state.set_running_patch(loaded);
         let Some(n) = loaded else {

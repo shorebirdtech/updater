@@ -706,11 +706,12 @@ pub struct CreateCrashReportRequest {
 
 impl CreateCrashReportRequest {
     /// Builds a crash report payload from a parsed `SBCR` v1 record.
-    /// Returns `None` when the record carries neither valid frames nor a signal.
+    /// Returns `None` when the record has no frames in an image the server
+    /// can symbolicate: the server refuses such a report, since a signal
+    /// number alone tells a developer nothing to act on.
     pub fn from_record(config: &UpdateConfig, record: &CrashRecordV1) -> Option<Self> {
         let frames = record.frames();
-        let signal = record.signal_opt();
-        if frames.is_empty() && signal.is_none() {
+        if frames.is_empty() {
             return None;
         }
         Some(Self {
@@ -722,7 +723,7 @@ impl CreateCrashReportRequest {
             dedup_hash: record.dedup_hash(&config.release_version),
             frames,
             exception_class_id: record.exception_class_id_opt(),
-            signal,
+            signal: record.signal_opt(),
             timestamp: record.timestamp_opt(),
         })
     }
@@ -1723,18 +1724,29 @@ mod tests {
         };
         assert!(super::CreateCrashReportRequest::from_record(&config, &empty).is_none());
 
+        // A signal with no frames the server can symbolicate isn't sent:
+        // the server refuses it.
         let sig_record = crate::crash_reporting::CrashRecordV1 {
             signal: 11,
-            ..empty
+            ..empty.clone()
         };
-        let req = super::CreateCrashReportRequest::from_record(&config, &sig_record)
-            .expect("signal-only record should build request");
+        assert!(super::CreateCrashReportRequest::from_record(&config, &sig_record).is_none());
+
+        let mut image_kinds = [0; crate::crash_reporting::MAX_CRASH_FRAMES];
+        let mut pc_offsets = [0; crate::crash_reporting::MAX_CRASH_FRAMES];
+        image_kinds[0] = crate::crash_reporting::CrashImageKind::Engine as u8;
+        pc_offsets[0] = 0x1234;
+        let framed = crate::crash_reporting::CrashRecordV1 {
+            frame_count: 1,
+            image_kinds,
+            pc_offsets,
+            ..sig_record
+        };
+        let req = super::CreateCrashReportRequest::from_record(&config, &framed)
+            .expect("a signal with frames builds a request");
         assert_eq!(req.signal, Some(11));
-        assert!(req.frames.is_empty());
-        assert_eq!(
-            req.dedup_hash,
-            sig_record.dedup_hash(&config.release_version)
-        );
+        assert_eq!(req.frames.len(), 1);
+        assert_eq!(req.dedup_hash, framed.dedup_hash(&config.release_version));
     }
 
     #[test]
