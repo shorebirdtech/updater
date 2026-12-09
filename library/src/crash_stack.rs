@@ -1,7 +1,7 @@
-// cspell:words AAPCS cflags cmdsize cpusubtype cputype dlclose dlpi dlsym dyld
+// cspell:words AAPCS cflags cmdsize cpusubtype cputype dlpi dyld
 // cspell:words EFAULT fomit getpid gprs gregs inproc iovec libsystem
 // cspell:words libunwindstack mbranch mcontext mcsize memsz mprotect ncmds
-// cspell:words NOLOAD nomem nostack phdr phnum readv regs seccomp segname
+// cspell:words nomem nostack phdr phnum readv regs seccomp segname
 // cspell:words sizeofcmds syscall sysconf vaddr vmaddr vmsize xpaclri
 //! Async-signal-safe capture of the crashing thread's stack, for the crash
 //! signal handler in `crash_reporting`.
@@ -14,10 +14,11 @@
 //! Offsets match what `Dart_GetStackTracePcOffsets` reports for an unhandled
 //! Dart exception, so both kinds of crash symbolicate against the same index:
 //! - an ELF snapshot (`libapp.so`, a patch's `dlc.vmcode`) is measured from
-//!   its load bias, which is its instructions' relocated address plus their
-//!   offset;
-//! - an assembly snapshot (`App.framework`) is measured from its isolate
-//!   instructions (`kDartIsolateSnapshotInstructions`);
+//!   its load bias, and a Mach-O one (`App.framework`, which flutter_tools
+//!   builds with `--snapshot_kind=app-aot-macho-dylib`) from its header,
+//!   where `__TEXT`'s `vmaddr` lands. Either way that is the instructions'
+//!   relocated address plus their offset, what `TryResolveRelocatedPcOffset`
+//!   in the VM's `dart_api_impl.cc` reports for a shared-object snapshot;
 //! - every frame but the interrupted one is a call address (return address
 //!   minus one), so a call that ends a function names that function.
 //!
@@ -36,6 +37,9 @@
 //!   code may stop there or skip frames. Dart AOT code always keeps frame
 //!   pointers, and Apple's arm64 ABI requires them, so Dart frames and iOS
 //!   engine frames walk.
+//! - Linux desktop and x64 macOS engines load the snapshot with Dart's own ELF
+//!   loader rather than the platform's, so the walk finds no Dart frames there,
+//!   only engine ones.
 //! - 32-bit targets (armv7, x86) record only the interrupted instruction:
 //!   neither ABI keeps a frame-pointer chain we can rely on.
 //! - On arm64 the caller of a leaf function is in `lr`, not in a frame
@@ -249,13 +253,8 @@ fn strip_pointer_auth(addr: usize) -> usize {
     let mut addr = addr;
     unsafe {
         std::arch::asm!(
-            "mov {tmp}, x30",
-            "mov x30, {addr}",
             "hint #7",
-            "mov {addr}, x30",
-            "mov x30, {tmp}",
-            addr = inout(reg) addr,
-            tmp = out(reg) _,
+            inout("x30") addr,
             options(nomem, nostack, preserves_flags),
         );
     }
@@ -403,7 +402,8 @@ mod platform {
             search.images.engine = range;
         } else if !info.dlpi_name.is_null() {
             let name = CStr::from_ptr(info.dlpi_name).to_bytes();
-            if name.ends_with(b"/libapp.so") {
+            // Older bionic reports a library by its bare name.
+            if name == b"libapp.so" || name.ends_with(b"/libapp.so") {
                 search.images.release = range;
             } else if name.ends_with(b"/dlc.vmcode") {
                 search.images.patch = range;
@@ -459,9 +459,6 @@ mod platform {
         fn _dyld_image_count() -> u32;
         fn _dyld_get_image_header(image_index: u32) -> *const MachHeader64;
         fn _dyld_get_image_name(image_index: u32) -> *const libc::c_char;
-        fn dlopen(filename: *const libc::c_char, flag: libc::c_int) -> *mut libc::c_void;
-        fn dlsym(handle: *mut libc::c_void, symbol: *const libc::c_char) -> *mut libc::c_void;
-        fn dlclose(handle: *mut libc::c_void) -> libc::c_int;
 
         /// Copies `size` bytes at `address` in `target_task` into `data`,
         /// returning an error for an unreadable address instead of faulting.
@@ -583,25 +580,10 @@ mod platform {
         name.ends_with(b"/App") && name.windows(15).any(|w| w == b"/App.framework/")
     }
 
-    /// Where the release's isolate instructions start, which Dart measures an
-    /// assembly snapshot's frames from (`TryResolveRelocatedPcOffset` in the
-    /// VM's `dart_api_impl.cc`), and the debug ELF's symbols are laid out
-    /// from. Null when the image doesn't export it.
-    unsafe fn isolate_instructions(name: *const libc::c_char) -> usize {
-        let handle = dlopen(name, libc::RTLD_NOLOAD | libc::RTLD_LAZY);
-        if handle.is_null() {
-            return 0;
-        }
-        let symbol = dlsym(handle, c"kDartIsolateSnapshotInstructions".as_ptr());
-        dlclose(handle);
-        symbol as usize
-    }
-
     /// Finds the engine (the image holding `own_address`) and the release
-    /// (`App.framework`) among the images dyld has loaded. The engine is
-    /// measured from its header; the release from its isolate instructions,
-    /// over the rest of its `__TEXT`. Patches on Apple platforms are
-    /// interpreted, so they have no native frames to find.
+    /// (`App.framework`) among the images dyld has loaded, each measured from
+    /// its header. An arm64 patch is interpreted, so it has no native frames
+    /// to find.
     pub fn find_images(own_address: usize) -> Images {
         let mut images = Images::default();
         unsafe {
@@ -614,12 +596,8 @@ mod platform {
                     continue;
                 }
                 let name = _dyld_get_image_name(index);
-                if name.is_null() || !is_release(CStr::from_ptr(name).to_bytes()) {
-                    continue;
-                }
-                let instructions = isolate_instructions(name);
-                if (range.0..range.1).contains(&instructions) {
-                    images.release = Some((instructions, range.1, instructions));
+                if !name.is_null() && is_release(CStr::from_ptr(name).to_bytes()) {
+                    images.release = Some(range);
                 }
             }
         }
