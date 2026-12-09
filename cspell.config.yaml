@@ -52,15 +52,15 @@ words:
   - EDQUOT
   - embedder
   - embedders
-  - EOCD
-  - flate
   - endtemplate
   - ENOSPC
+  - EOCD
   - EPERM
   - EROFS
   - eseidel
   - felangel
   - ffigen
+  - flate
   - gclient
   - goldens
   - hdpi
@@ -86,20 +86,21 @@ words:
   - nscloud
   - ONSTACK
   - oslog
+  - pbxproj
   - pthread
   - pubspec
   - repr
   - reqwest
-  - RESETHAND
   - reselects
+  - RESETHAND
   - retryability
   - rlib
-  - roundtrips
-  - rposition
-  - rsplit
-  - RSASSA
   - rollforward
   - rollouts
+  - roundtrips
+  - rposition
+  - RSASSA
+  - rsplit
   - RTLD
   - rustc
   - rustflags
@@ -108,6 +109,7 @@ words:
   - rustup
   - SBCR
   - serde
+  - SETMASK
   - shorebirdtech
   - SIGABRT
   - sigaction
@@ -116,7 +118,9 @@ words:
   - SIGBUS
   - sigemptyset
   - SIGINFO
+  - sigismember
   - sigmask
+  - sigpending
   - SIGSEGV
   - sigset
   - SIGSTKSZ
@@ -125,30 +129,28 @@ words:
   - staticlib
   - subosito
   - subpackages
+  - Swatinem
   - swiftpm
+  - symbolicate
+  - symbolicates
   - symbolication
+  - taiki
   - tombstoned
   - tombstoning
   - ucontext
-  - ureq
   - unbootable
   - unbooted
   - unparseable
   - unreviewable
   - unwritable
+  - ureq
   - usize
-  - Swatinem
-  - taiki
   - Verdana
   - vmcode
   - webpki
   - withf
+  - xcodeproj
   - xlink
+  - zopfli
   - zstandard
   - zstd
-  - zopfli
-  - xcodeproj
-  - pbxproj
-  - SETMASK
-  - sigismember
-  - sigpending

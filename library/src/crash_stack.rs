@@ -1,3 +1,8 @@
+// cspell:words AAPCS cflags cmdsize cpusubtype cputype dlclose dlpi dlsym dyld
+// cspell:words EFAULT fomit getpid gprs gregs inproc iovec libsystem
+// cspell:words libunwindstack mbranch mcontext mcsize memsz mprotect ncmds
+// cspell:words NOLOAD nomem nostack phdr phnum readv regs seccomp segname
+// cspell:words sizeofcmds syscall sysconf vaddr vmaddr vmsize xpaclri
 //! Async-signal-safe capture of the crashing thread's stack, for the crash
 //! signal handler in `crash_reporting`.
 //!
