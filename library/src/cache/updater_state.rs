@@ -50,6 +50,7 @@ const SHOREBIRD_OWNED_PATHS: &[&str] = &[
     "pointers.json",
     "patches_state.json",
     PENDING_CRASH_FILE_NAME,
+    crate::boot_watch::BOOT_CRASH_FILE_NAME,
 ];
 
 /// Records the updater's "state of the world": which patches we have

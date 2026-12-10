@@ -435,8 +435,8 @@ fn write_record_to_fd(record: &CrashRecordV1) {
 /// not only those opted in to crash reporting. It sets no alternate stack: a
 /// crash reporter that installs its own only when none is set would otherwise
 /// run on ours, which may be smaller than it needs.
+#[cfg(unix)]
 pub(crate) fn install_signal_handlers() {
-    #[cfg(unix)]
     unix_signals::install_handlers();
 }
 
@@ -504,13 +504,15 @@ mod unix_signals {
             sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
             libc::sigemptyset(&mut sa.sa_mask);
 
-            libc::sigaction(libc::SIGSEGV, &sa, &raw mut PREV_SIGSEGV);
+            // `abort()` ends the process even when SIGABRT is ignored, so
+            // ours stays installed to record it.
             libc::sigaction(libc::SIGABRT, &sa, &raw mut PREV_SIGABRT);
-            libc::sigaction(libc::SIGBUS, &sa, &raw mut PREV_SIGBUS);
-            // SIGILL and SIGTRAP are new to this handler: where the app ignores
-            // one, leave it ignored rather than turn a trap it skips into one
-            // that faults again on return.
+            // Where the app ignores a fault signal, leave it ignored: our
+            // handler would return from a fault it skips, and the fault would
+            // repeat (a hang where the kernel would have ended the process).
             for (sig, prev) in [
+                (libc::SIGSEGV, &raw mut PREV_SIGSEGV),
+                (libc::SIGBUS, &raw mut PREV_SIGBUS),
                 (libc::SIGILL, &raw mut PREV_SIGILL),
                 (libc::SIGTRAP, &raw mut PREV_SIGTRAP),
             ] {

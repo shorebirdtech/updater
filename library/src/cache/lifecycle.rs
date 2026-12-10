@@ -762,9 +762,16 @@ impl PatchLifecycle {
         n: usize,
         running_patch: Option<usize>,
     ) -> Result<()> {
-        if self.pointers.currently_booting_patch == Some(n) {
-            self.pointers.currently_booting_patch = None;
-            self.pointers.boot_started_at = None;
+        let retries_name_n = matches!(&self.pointers.boot_retries, Some(r) if r.patch == n);
+        if self.pointers.currently_booting_patch == Some(n) || retries_name_n {
+            if self.pointers.currently_booting_patch == Some(n) {
+                self.pointers.currently_booting_patch = None;
+                self.pointers.boot_started_at = None;
+            }
+            if retries_name_n {
+                // A patch installed again later starts its retries afresh.
+                self.pointers.boot_retries = None;
+            }
             self.save_pointers()?;
         }
         if running_patch == Some(n) && self.installed_assets_dir(n).exists() {
@@ -1460,6 +1467,29 @@ mod tests {
     fn pointers_load_default_when_missing() {
         let (_tmp, lifecycle) = fixture();
         assert_eq!(lifecycle.pointers(), &ReleasePointers::default());
+    }
+
+    #[test]
+    fn rollback_clears_boot_retries_for_that_patch() {
+        let tmp = TempDir::new().unwrap();
+        let mut lifecycle = reload_at(tmp.path());
+        install_state(&lifecycle, 1, 5);
+        lifecycle.pointers.next_boot_patch = Some(1);
+        lifecycle.record_boot_start(1).unwrap();
+        lifecycle.record_uncrashed_boot_death(1).unwrap();
+        lifecycle.record_boot_start(1).unwrap();
+        lifecycle.record_uncrashed_boot_death(1).unwrap();
+        lifecycle.uninstall(1).unwrap();
+        assert_eq!(reload_at(tmp.path()).pointers().boot_retries, None);
+
+        // Installed again, it gets its full retries.
+        install_state(&lifecycle, 1, 5);
+        lifecycle.pointers.next_boot_patch = Some(1);
+        lifecycle.record_boot_start(1).unwrap();
+        assert_eq!(
+            lifecycle.record_uncrashed_boot_death(1).unwrap(),
+            UncrashedBootDeath::Retrying { deaths: 1 }
+        );
     }
 
     #[test]

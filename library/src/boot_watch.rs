@@ -161,6 +161,9 @@ pub(crate) fn record_fatal_signal(sig: libc::c_int) {
     let mut buf = [0u8; 96];
     let len = format_record(&mut buf, patch, boot_started_at, sig.max(0) as u64);
     unsafe {
+        // The handler we chain to may read errno; leave it as the fault left it.
+        let errno = errno_location();
+        let saved_errno = *errno;
         let fd = libc::open(
             path,
             libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC,
@@ -170,7 +173,19 @@ pub(crate) fn record_fatal_signal(sig: libc::c_int) {
             libc::write(fd, buf.as_ptr().cast(), len);
             libc::close(fd);
         }
+        *errno = saved_errno;
     }
+}
+
+/// This thread's `errno`.
+#[cfg(unix)]
+unsafe fn errno_location() -> *mut libc::c_int {
+    #[cfg(any(target_os = "android", target_os = "netbsd", target_os = "openbsd"))]
+    return libc::__errno();
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    return libc::__error();
+    #[cfg(any(target_os = "linux", target_os = "emscripten"))]
+    return libc::__errno_location();
 }
 
 /// Writes the record into `buf` without allocating; returns its length.
@@ -281,13 +296,20 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn fatal_signal_while_watching_records_and_still_kills() {
-        for sig in [libc::SIGABRT, libc::SIGTRAP, libc::SIGILL] {
+        for sig in [libc::SIGSEGV, libc::SIGABRT, libc::SIGTRAP, libc::SIGILL] {
             let tmp = tempfile::TempDir::new().unwrap();
             watch(tmp.path(), 3, Some(1_700_000_042));
             let pid = unsafe { libc::fork() };
             if pid == 0 {
                 unsafe {
-                    libc::raise(sig);
+                    if sig == libc::SIGSEGV {
+                        // A real fault: the test harness's own SIGSEGV handler
+                        // (chained after ours) returns from a raised one, but a
+                        // fault repeats once it restores the default action.
+                        std::ptr::write_volatile(std::ptr::without_provenance_mut::<u8>(8), 1);
+                    } else {
+                        libc::raise(sig);
+                    }
                     libc::_exit(0);
                 }
             }
