@@ -184,7 +184,7 @@ unsafe fn errno_location() -> *mut libc::c_int {
     return libc::__errno();
     #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
     return libc::__error();
-    #[cfg(any(target_os = "linux", target_os = "emscripten"))]
+    #[cfg(target_os = "linux")]
     return libc::__errno_location();
 }
 
