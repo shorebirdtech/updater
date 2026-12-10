@@ -744,6 +744,13 @@ fn run_call(env: &CaseEnv, step: &Value, case: &Value) -> Result<Option<Value>, 
             updater::testing_reset_config();
             None
         }
+        "crash" => {
+            // SIGSEGV: what the signal handler records, then the process is
+            // gone.
+            updater::testing_record_fatal_signal(11);
+            updater::testing_reset_config();
+            None
+        }
         "report_launch_start" => {
             engine::shorebird_report_launch_start();
             None
@@ -855,6 +862,7 @@ const CALLS_WITH_RESULT: &[&str] = &[
 ];
 const CALLS_WITHOUT_RESULT: &[&str] = &[
     "restart",
+    "crash",
     "report_launch_start",
     "report_launch_success",
     "report_launch_failure",
@@ -968,7 +976,7 @@ fn validate_case(case: &Value) -> Vec<String> {
             if step["background"] != true {
                 p.push(format!("{at}: background must be true"));
             }
-            if call.is_empty() || call == "await" || call == "restart" {
+            if call.is_empty() || call == "await" || call == "restart" || call == "crash" {
                 p.push(format!("{at}: \"{call}\" cannot run in the background"));
             }
             if step.get("expect").is_some() {

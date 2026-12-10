@@ -158,6 +158,36 @@ pub struct ReleasePointers {
 
     /// Unix timestamp (seconds) when `currently_booting_patch` was set.
     pub boot_started_at: Option<u64>,
+
+    /// Consecutive boots of one patch that died with no crash seen (a kill,
+    /// or a crash no handler of ours caught). Each is retried until there
+    /// are more than [`MAX_BOOT_RETRIES`]. Cleared by a successful boot or a
+    /// recorded boot failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_retries: Option<BootRetries>,
+}
+
+/// How many boots of `patch` in a row died with no crash seen.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct BootRetries {
+    pub patch: usize,
+    pub deaths: u32,
+}
+
+/// Boot deaths with no crash seen that a patch is retried after. The next
+/// one marks it `Bad{BootCrash}`: a crash our handler misses (one a crash
+/// reporter ends with `_exit`, an uncaught Java exception, which Android ends
+/// with `SIGKILL`) shows the user at most this many more failed launches
+/// than a crash we see.
+pub const MAX_BOOT_RETRIES: u32 = 2;
+
+/// What [`PatchLifecycle::record_uncrashed_boot_death`] did.
+#[derive(Clone, Debug, PartialEq)]
+pub enum UncrashedBootDeath {
+    /// The breadcrumb is cleared and the patch stays next boot.
+    Retrying { deaths: u32 },
+    /// Too many in a row: the patch is `Bad{BootCrash}`.
+    MarkedBad { deaths: u32 },
 }
 
 /// Per-release patch lifecycle and storage. Owns
@@ -700,6 +730,7 @@ impl PatchLifecycle {
         }
         self.pointers.currently_booting_patch = None;
         self.pointers.boot_started_at = None;
+        self.pointers.boot_retries = None;
         self.save_pointers()?;
         if !installed {
             return Ok(None);
@@ -791,8 +822,30 @@ impl PatchLifecycle {
         self.mark_bad(n, BadReason::BootCrash)?;
         self.pointers.currently_booting_patch = None;
         self.pointers.boot_started_at = None;
+        self.pointers.boot_retries = None;
         self.save_pointers()?;
         self.recompute_next_boot()
+    }
+
+    /// Records that a boot of patch `n` died with no crash seen. Up to
+    /// [`MAX_BOOT_RETRIES`] in a row, clears the breadcrumb and leaves `n`
+    /// next boot, so the next launch tries it again; the one after that is
+    /// [`Self::record_boot_failure`]. The count and the cleared breadcrumb
+    /// are one write, so a death in between retries nothing twice.
+    pub fn record_uncrashed_boot_death(&mut self, n: usize) -> Result<UncrashedBootDeath> {
+        let deaths = match &self.pointers.boot_retries {
+            Some(retries) if retries.patch == n => retries.deaths.saturating_add(1),
+            _ => 1,
+        };
+        if deaths > MAX_BOOT_RETRIES {
+            self.record_boot_failure(n)?;
+            return Ok(UncrashedBootDeath::MarkedBad { deaths });
+        }
+        self.pointers.currently_booting_patch = None;
+        self.pointers.boot_started_at = None;
+        self.pointers.boot_retries = Some(BootRetries { patch: n, deaths });
+        self.save_pointers()?;
+        Ok(UncrashedBootDeath::Retrying { deaths })
     }
 
     /// Called at init. If `currently_booting_patch` is still set from a
@@ -1410,6 +1463,75 @@ mod tests {
     }
 
     #[test]
+    fn uncrashed_boot_deaths_retry_then_mark_bad() {
+        let tmp = TempDir::new().unwrap();
+        let mut lifecycle = reload_at(tmp.path());
+        install_state(&lifecycle, 1, 5);
+        lifecycle.pointers.next_boot_patch = Some(1);
+        for deaths in 1..=MAX_BOOT_RETRIES {
+            lifecycle.record_boot_start(1).unwrap();
+            assert_eq!(
+                lifecycle.record_uncrashed_boot_death(1).unwrap(),
+                UncrashedBootDeath::Retrying { deaths }
+            );
+            let reloaded = reload_at(tmp.path());
+            assert_eq!(reloaded.pointers().next_boot_patch, Some(1));
+            assert_eq!(reloaded.pointers().currently_booting_patch, None);
+            assert_eq!(
+                reloaded.pointers().boot_retries,
+                Some(BootRetries { patch: 1, deaths })
+            );
+        }
+        lifecycle.record_boot_start(1).unwrap();
+        assert_eq!(
+            lifecycle.record_uncrashed_boot_death(1).unwrap(),
+            UncrashedBootDeath::MarkedBad {
+                deaths: MAX_BOOT_RETRIES + 1
+            }
+        );
+        let reloaded = reload_at(tmp.path());
+        assert!(matches!(
+            reloaded.read_state(1),
+            Some(PatchState::Bad {
+                reason: BadReason::BootCrash,
+                ..
+            })
+        ));
+        assert_eq!(reloaded.pointers().next_boot_patch, None);
+        assert_eq!(reloaded.pointers().boot_retries, None);
+    }
+
+    #[test]
+    fn boot_success_clears_boot_retries() {
+        let tmp = TempDir::new().unwrap();
+        let mut lifecycle = reload_at(tmp.path());
+        install_state(&lifecycle, 1, 5);
+        lifecycle.pointers.next_boot_patch = Some(1);
+        lifecycle.record_boot_start(1).unwrap();
+        lifecycle.record_uncrashed_boot_death(1).unwrap();
+        lifecycle.record_boot_start(1).unwrap();
+        lifecycle.record_boot_success().unwrap();
+        assert_eq!(reload_at(tmp.path()).pointers().boot_retries, None);
+    }
+
+    #[test]
+    fn boot_retries_count_one_patch() {
+        let tmp = TempDir::new().unwrap();
+        let mut lifecycle = reload_at(tmp.path());
+        install_state(&lifecycle, 1, 5);
+        lifecycle.pointers.next_boot_patch = Some(1);
+        lifecycle.record_boot_start(1).unwrap();
+        lifecycle.record_uncrashed_boot_death(1).unwrap();
+        lifecycle.record_boot_start(1).unwrap();
+        lifecycle.record_uncrashed_boot_death(1).unwrap();
+        // A death booting another patch starts its own count.
+        assert_eq!(
+            lifecycle.record_uncrashed_boot_death(2).unwrap(),
+            UncrashedBootDeath::Retrying { deaths: 1 }
+        );
+    }
+
+    #[test]
     fn pointers_save_and_reload_roundtrip() {
         let tmp = TempDir::new().unwrap();
         {
@@ -1419,6 +1541,7 @@ mod tests {
                 last_booted_patch: Some(2),
                 currently_booting_patch: None,
                 boot_started_at: None,
+                boot_retries: None,
             };
             lifecycle.save_pointers().unwrap();
         }

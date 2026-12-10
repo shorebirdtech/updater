@@ -436,6 +436,15 @@ impl UpdaterState {
         self.lifecycle.record_boot_failure(patch_number)
     }
 
+    /// Records that a boot of `patch_number` died with no crash seen: retries
+    /// it, or marks it `Bad{BootCrash}` once it has died too often.
+    pub fn record_uncrashed_boot_death_for_patch(
+        &mut self,
+        patch_number: usize,
+    ) -> Result<super::lifecycle::UncrashedBootDeath> {
+        self.lifecycle.record_uncrashed_boot_death(patch_number)
+    }
+
     /// Records that the in-flight boot succeeded. Returns the patch recorded
     /// as booted: `None` when the breadcrumb named a patch no longer
     /// installed.

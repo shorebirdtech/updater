@@ -31,10 +31,12 @@ words:
   - cdylib
   - classpath
   - clippy
+  - cloexec
   - codegen
   - comde
   - compatch
   - Condvar
+  - creat
   - dashmap
   - datadir
   - debuggerd
@@ -115,12 +117,14 @@ words:
   - sigaltstack
   - SIGBUS
   - sigemptyset
+  - sigill
   - SIGINFO
   - sigmask
   - SIGSEGV
   - sigset
   - SIGSTKSZ
   - sigstore
+  - sigtrap
   - SIGUSR
   - staticlib
   - subosito
@@ -129,7 +133,9 @@ words:
   - symbolication
   - tombstoned
   - tombstoning
+  - trunc
   - ucontext
+  - uncrashed
   - ureq
   - unbootable
   - unbooted
@@ -141,8 +147,12 @@ words:
   - taiki
   - Verdana
   - vmcode
+  - waitpid
   - webpki
+  - wifsignaled
   - withf
+  - wronly
+  - wtermsig
   - xlink
   - zstandard
   - zstd

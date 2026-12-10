@@ -430,6 +430,16 @@ fn write_record_to_fd(record: &CrashRecordV1) {
     }
 }
 
+/// Installs the chaining signal handlers without an alternate signal stack,
+/// for the boot watch (`boot_watch.rs`), which runs in every app with a patch,
+/// not only those opted in to crash reporting. It sets no alternate stack: a
+/// crash reporter that installs its own only when none is set would otherwise
+/// run on ours, which may be smaller than it needs.
+pub(crate) fn install_signal_handlers() {
+    #[cfg(unix)]
+    unix_signals::install_handlers();
+}
+
 /// Reads and removes `{storage_dir}/pending_crash.bin` if present and valid.
 pub fn take_pending_crash(storage_dir: &Path) -> Option<CrashRecordV1> {
     let path = pending_crash_path(storage_dir);
@@ -443,13 +453,22 @@ mod unix_signals {
     use super::*;
     use std::sync::Once;
 
-    static INSTALL_ONCE: Once = Once::new();
+    static ALT_STACK_ONCE: Once = Once::new();
+    static HANDLERS_ONCE: Once = Once::new();
     static mut PREV_SIGSEGV: libc::sigaction = unsafe { std::mem::zeroed() };
     static mut PREV_SIGABRT: libc::sigaction = unsafe { std::mem::zeroed() };
     static mut PREV_SIGBUS: libc::sigaction = unsafe { std::mem::zeroed() };
+    static mut PREV_SIGILL: libc::sigaction = unsafe { std::mem::zeroed() };
+    static mut PREV_SIGTRAP: libc::sigaction = unsafe { std::mem::zeroed() };
+
+    /// Signals the handler catches only for the boot watch (a Swift
+    /// `fatalError`, a Rust or C++ trap); crash reporting doesn't record them.
+    fn is_boot_watch_only_signal(sig: libc::c_int) -> bool {
+        matches!(sig, libc::SIGILL | libc::SIGTRAP)
+    }
 
     pub fn install() {
-        INSTALL_ONCE.call_once(|| unsafe {
+        ALT_STACK_ONCE.call_once(|| unsafe {
             // An alternate signal stack is per-thread, so this covers only
             // the thread that first arms. Android's bionic gives every pthread
             // one; elsewhere (iOS, macOS, Linux) a stack overflow on another
@@ -471,7 +490,12 @@ mod unix_signals {
                     libc::sigaltstack(&ss, std::ptr::null_mut());
                 }
             }
+        });
+        install_handlers();
+    }
 
+    pub fn install_handlers() {
+        HANDLERS_ONCE.call_once(|| unsafe {
             // Omit SA_RESETHAND so handlers that recover and return (such as
             // ART's implicit null-check SIGSEGV handler on Android) keep the
             // chain intact for subsequent signals instead of leaving SIG_DFL.
@@ -483,11 +507,23 @@ mod unix_signals {
             libc::sigaction(libc::SIGSEGV, &sa, &raw mut PREV_SIGSEGV);
             libc::sigaction(libc::SIGABRT, &sa, &raw mut PREV_SIGABRT);
             libc::sigaction(libc::SIGBUS, &sa, &raw mut PREV_SIGBUS);
+            // SIGILL and SIGTRAP are new to this handler: where the app ignores
+            // one, leave it ignored rather than turn a trap it skips into one
+            // that faults again on return.
+            for (sig, prev) in [
+                (libc::SIGILL, &raw mut PREV_SIGILL),
+                (libc::SIGTRAP, &raw mut PREV_SIGTRAP),
+            ] {
+                if libc::sigaction(sig, &sa, prev) == 0 && (*prev).sa_sigaction == libc::SIG_IGN {
+                    libc::sigaction(sig, prev, std::ptr::null_mut());
+                }
+            }
         });
     }
 
     pub(super) fn write_signal_record(sig: libc::c_int) {
-        if !CRASH_CAPTURE_ENABLED.load(Ordering::Acquire)
+        if is_boot_watch_only_signal(sig)
+            || !CRASH_CAPTURE_ENABLED.load(Ordering::Acquire)
             || EXPLICIT_CRASH_RECORDED.load(Ordering::Acquire)
         {
             return;
@@ -519,10 +555,13 @@ mod unix_signals {
         info: *mut libc::siginfo_t,
         ucontext: *mut libc::c_void,
     ) {
+        crate::boot_watch::record_fatal_signal(sig);
         let prev = match sig {
             libc::SIGSEGV => &raw const PREV_SIGSEGV,
             libc::SIGABRT => &raw const PREV_SIGABRT,
             libc::SIGBUS => &raw const PREV_SIGBUS,
+            libc::SIGILL => &raw const PREV_SIGILL,
+            libc::SIGTRAP => &raw const PREV_SIGTRAP,
             _ => std::ptr::null(),
         };
         unsafe { handle_signal(sig, info, ucontext, prev) };

@@ -161,7 +161,8 @@ Every key is optional. `call` is one of:
 | call | C API | result compared with `expect` |
 |---|---|---|
 | `init` | `shorebird_init`; takes optional `release_version`, `host_bundle_id` (default null), `yaml` | bool |
-| `restart` | none: the process dies here and a new one starts (all in-memory state gone, disk kept) | none |
+| `restart` | none: the process is killed here (`SIGKILL`: no handler runs) and a new one starts (all in-memory state gone, disk kept) | none |
+| `crash` | none: the process dies of a fatal signal here (`SIGSEGV`), so the boot watch's signal handler writes `storage/boot_crash.txt` if a boot is watched, then a new one starts as for `restart`. On every platform, including those where the updater installs no handler | none |
 | `report_launch_start` | `shorebird_report_launch_start` | none |
 | `report_launch_success` | `shorebird_report_launch_success` | none |
 | `report_launch_failure` | `shorebird_report_launch_failure` | none |
@@ -179,8 +180,10 @@ Every key is optional. `call` is one of:
 
 A step without `call` only writes or checks files.
 
-`restart` is how crashes and kills are written: whatever the updater put on
-disk before the `restart` is what the next process finds. A kill in the middle
+`restart` and `crash` are how kills and crashes are written: whatever the
+updater put on disk before them is what the next process finds. A death while
+booting a patch is a crash only if the boot's crash record says so; otherwise
+the patch is retried a limited number of times (`boot_retries`). A kill in the middle
 of an operation that the C API cannot interrupt (between the download and the
 install, say) is written as a case whose `files` hold the state that kill
 leaves behind.
