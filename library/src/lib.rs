@@ -9,6 +9,7 @@ mod logging_macros;
 pub mod c_api;
 
 // Declare other .rs file/module exists, but make them private.
+mod boot_watch;
 mod cache;
 mod config;
 mod crash_reporting;
@@ -41,6 +42,11 @@ pub use test_engine_callbacks::callbacks as testing_engine_callbacks;
 /// test can check the state they leave on disk.
 #[cfg(feature = "test-hooks")]
 pub use updater::testing_wait_for_event_flushes;
+
+/// Records a fatal signal as the signal handler would, so a test can crash a
+/// boot; see `boot_watch`.
+#[cfg(feature = "test-hooks")]
+pub use boot_watch::testing_record_fatal_signal;
 
 // Take all public items from the updater namespace and make them public.
 pub use self::updater::*;

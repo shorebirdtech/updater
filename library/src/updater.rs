@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use crate::file_errors::{FileOperation, IoResultExt};
 use anyhow::{Context, Result};
 
-use crate::cache::lifecycle::{self, BadReason, DownloadAction, SkipReason};
+use crate::cache::lifecycle::{self, BadReason, DownloadAction, SkipReason, UncrashedBootDeath};
 use crate::cache::{PatchInfo, StateLock, UpdaterState};
 use crate::config::{set_config, with_config, UpdateConfig};
 use crate::events::{EventType, PatchEvent};
@@ -501,14 +501,17 @@ fn require_signature_verifier(config: &YamlConfig, has_verifier: bool) -> Result
     Ok(())
 }
 
-/// If, at initialization time, we detect that we were in the process of booting a patch, report a
-/// failure to boot for that patch and queue an event to report the failure.
+/// If, at initialization time, we detect that we were in the process of booting a patch, handle
+/// that death: a crash (one the boot watch recorded) marks the patch bad and queues a failure
+/// event; a death with no crash seen retries the patch a limited number of times first (see
+/// `boot_watch.rs`).
 pub fn handle_prior_boot_failure_if_necessary() -> Result<(), InitError> {
     with_config(|config| {
         let (_lock, mut state) = load_state(config)?;
+        let crash_record = crate::boot_watch::read_record(&config.storage_dir);
         if let Some(patch) = state.currently_booting_patch() {
-            let boot_time_info = state
-                .boot_started_at()
+            let boot_started_at = state.boot_started_at();
+            let boot_time_info = boot_started_at
                 .map(|ts| format!(",boot_started_at={ts}"))
                 .unwrap_or_default();
 
@@ -518,20 +521,56 @@ pub fn handle_prior_boot_failure_if_necessary() -> Result<(), InitError> {
             };
 
             let now = crate::time::unix_timestamp();
-            let message = format!(
-                "crash_recovery: patch {} failed to boot (detected_at={now}{boot_time_info},{file_info})",
-                patch.number
-            );
+            let details = format!("detected_at={now}{boot_time_info},{file_info}");
+            let crash_signal = crash_record
+                .filter(|r| r.is_for(patch.number, boot_started_at))
+                .map(|r| r.signal);
 
-            state.record_boot_failure_for_patch(patch.number)?;
-            state.queue_event(PatchEvent::new(
-                config,
-                EventType::PatchInstallFailure,
-                patch.number,
-                state.client_id(),
-                Some(&message),
-            ))?;
+            let failure = match crash_signal {
+                Some(signal) => {
+                    state.record_boot_failure_for_patch(patch.number)?;
+                    Some(format!("death=crash,signal={signal}"))
+                }
+                None => match state.record_uncrashed_boot_death_for_patch(patch.number)? {
+                    UncrashedBootDeath::Retrying { deaths } => {
+                        shorebird_info!(
+                            "Patch {} died while booting with no crash seen; trying it again.",
+                            patch.number
+                        );
+                        let message = format!(
+                            "boot_death_retried: patch {} died while booting with no crash seen ({details},deaths={deaths})",
+                            patch.number
+                        );
+                        state.queue_event(PatchEvent::diagnostic(
+                            config,
+                            "boot_death_retried",
+                            patch.number,
+                            state.client_id(),
+                            &message,
+                        ))?;
+                        None
+                    }
+                    UncrashedBootDeath::MarkedBad { deaths } => {
+                        Some(format!("death=no_crash_seen,deaths={deaths}"))
+                    }
+                },
+            };
+            if let Some(death) = failure {
+                let message = format!(
+                    "crash_recovery: patch {} failed to boot ({details},{death})",
+                    patch.number
+                );
+                state.queue_event(PatchEvent::new(
+                    config,
+                    EventType::PatchInstallFailure,
+                    patch.number,
+                    state.client_id(),
+                    Some(&message),
+                ))?;
+            }
         }
+        // Read by now, or for a boot that already ended.
+        crate::boot_watch::clear_record(&config.storage_dir);
         state.lifecycle().cleanup_unreferenced_patch_dirs();
 
         if config.crash_reporting {
@@ -1979,7 +2018,8 @@ pub fn running_patch() -> anyhow::Result<Option<PatchInfo>> {
 pub fn report_launch_start() -> anyhow::Result<()> {
     shorebird_info!("Reporting launch start.");
 
-    with_mut_state(|state| {
+    with_config(|config| {
+        let (_lock, mut state) = load_state(config)?;
         let next_boot_patch = state.next_boot_patch();
         // Capture what this run is using. None means we're booting the base
         // release. Backed by a session-scoped global, not by PatchesState
@@ -1988,6 +2028,11 @@ pub fn report_launch_start() -> anyhow::Result<()> {
         state.set_running_patch(next_boot_patch.as_ref().map(|p| p.number));
         if let Some(next_boot_patch) = next_boot_patch {
             state.record_boot_start_for_patch(next_boot_patch.number)?;
+            crate::boot_watch::watch(
+                &config.storage_dir,
+                next_boot_patch.number,
+                state.boot_started_at(),
+            );
         }
         Ok(())
     })
@@ -2008,6 +2053,7 @@ pub fn report_launch_paused() -> anyhow::Result<()> {
         return Ok(());
     }
     crate::crash_reporting::pause();
+    crate::boot_watch::stop();
     let Some(patch_number) = crate::config::running_patch_number() else {
         return Ok(());
     };
@@ -2033,7 +2079,22 @@ pub fn report_launch_resumed() -> anyhow::Result<()> {
         return Ok(());
     };
     shorebird_info!("Reporting launch resumed.");
-    with_mut_state(|state| state.lifecycle_mut().record_boot_resume(patch_number))
+    with_config(|config| {
+        let (_lock, mut state) = load_state(config)?;
+        arm_boot(config, &mut state, patch_number)
+    })
+}
+
+/// Arms the breadcrumb for `patch_number`, the patch this process is running,
+/// and watches its boot for a crash.
+fn arm_boot(
+    config: &UpdateConfig,
+    state: &mut UpdaterState,
+    patch_number: usize,
+) -> anyhow::Result<()> {
+    state.lifecycle_mut().record_boot_resume(patch_number)?;
+    crate::boot_watch::watch(&config.storage_dir, patch_number, state.boot_started_at());
+    Ok(())
 }
 
 /// Report that the current active path failed to launch.
@@ -2088,7 +2149,10 @@ fn record_launch_failure(only_patch: Option<usize>) -> anyhow::Result<()> {
 pub fn report_launch_success() -> anyhow::Result<()> {
     shorebird_info!("Reporting successful launch.");
     crate::config::set_launch_outcome_reported();
-    record_launch_success(BootToRecord::Breadcrumb)
+    let result = record_launch_success(BootToRecord::Breadcrumb);
+    // Only now: a crash while recording success is still a boot crash.
+    crate::boot_watch::stop();
+    result
 }
 
 /// Which boot a success report records.
@@ -2189,7 +2253,8 @@ fn is_running_patch(report: &str, loaded: Option<usize>) -> bool {
 /// whatever `next_boot_patch` says by now.
 pub fn report_launch_start_for_patch(loaded: Option<usize>) -> anyhow::Result<()> {
     shorebird_info!("Reporting launch start for patch {:?}.", loaded);
-    with_mut_state(|state| {
+    with_config(|config| {
+        let (_lock, mut state) = load_state(config)?;
         state.set_running_patch(loaded);
         let Some(n) = loaded else {
             return Ok(());
@@ -2204,7 +2269,7 @@ pub fn report_launch_start_for_patch(loaded: Option<usize>) -> anyhow::Result<()
         }
         // Arms the patch that is running, like a resume: it must be
         // installed, not necessarily next boot.
-        state.lifecycle_mut().record_boot_resume(n)
+        arm_boot(config, &mut state, n)
     })
 }
 
@@ -2239,7 +2304,11 @@ pub fn report_launch_success_for_patch(loaded: Option<usize>) -> anyhow::Result<
         // record, but send what's queued.
         _ => BootToRecord::Nothing,
     };
-    record_launch_success(record)
+    let result = record_launch_success(record);
+    if running {
+        crate::boot_watch::stop();
+    }
+    result
 }
 
 /// [`report_launch_failure`] for the patch the engine loaded. A base release
@@ -2299,6 +2368,13 @@ mod tests {
         fn open(&self) -> anyhow::Result<Box<dyn crate::ReadSeek>> {
             Ok(Box::new(std::io::Cursor::new(vec![])))
         }
+    }
+
+    /// The process crashes here: a fatal signal while this process watches
+    /// a boot (`boot_watch.rs`) writes the record the next init reads.
+    pub fn simulate_boot_crash() -> anyhow::Result<()> {
+        crate::boot_watch::testing_record_fatal_signal(11);
+        Ok(())
     }
 
     pub fn init_for_testing(tmp_dir: &TempDir, base_url: Option<&str>) {
@@ -2450,6 +2526,8 @@ mod tests {
             assert!(state.copy_events(1).is_empty());
             Ok(())
         })?;
+        // ...and crash.
+        simulate_boot_crash()?;
 
         // Pretend we're starting the app a second time
         init_for_testing(&tmp_dir, None);
@@ -4897,6 +4975,7 @@ mod state_recovery_tests {
             Ok(())
         })?;
 
+        crate::updater::tests::simulate_boot_crash()?;
         // Simulate crash: delete the patch artifact but leave state intact.
         let patches_dir = tmp_dir.path().join("patches");
         assert!(
@@ -4931,6 +5010,7 @@ mod state_recovery_tests {
         install_fake_patch(1)?;
         report_launch_start()?;
         // Don't call report_launch_success — simulate crash.
+        crate::updater::tests::simulate_boot_crash()?;
 
         // Reinitialize.
         init_for_testing(&tmp_dir, None);
@@ -4977,6 +5057,7 @@ mod state_recovery_tests {
         install_fake_patch(1)?;
         report_launch_start()?;
 
+        crate::updater::tests::simulate_boot_crash()?;
         // Delete the patch artifact to simulate file going missing.
         let patches_dir = tmp_dir.path().join("patches");
         std::fs::remove_dir_all(&patches_dir)?;
@@ -5151,13 +5232,14 @@ mod state_recovery_tests {
     /// next init, as a death before success always has.
     #[serial]
     #[test]
-    fn death_after_resumed_marks_patch_bad() -> Result<()> {
+    fn crash_after_resumed_marks_patch_bad() -> Result<()> {
         let tmp_dir = TempDir::new().unwrap();
         init_for_testing(&tmp_dir, None);
         install_fake_patch(1)?;
         report_launch_start()?;
         crate::report_launch_paused()?;
         crate::report_launch_resumed()?;
+        crate::updater::tests::simulate_boot_crash()?;
 
         init_for_testing(&tmp_dir, None);
 
@@ -5310,6 +5392,7 @@ mod state_recovery_tests {
         install_fake_patch(2)?;
         report_launch_start()?;
         // Crash — don't report success.
+        crate::updater::tests::simulate_boot_crash()?;
 
         // Reinitialize: crash recovery marks patch 2 as bad.
         init_for_testing(&tmp_dir, None);
@@ -6118,25 +6201,25 @@ mod multi_engine_tests {
 
         // The patch should NOT be marked as bad (Engine A booted successfully!)
         // But when report_launch_start() is called multiple times at the Rust level,
-        // the second call re-sets currently_booting_patch, causing a false positive.
+        // the second call re-sets currently_booting_patch, so the next init sees a
+        // death while booting.
         //
         // NOTE: The C++ fix in TryLoadFromPatch() uses std::once_flag to prevent
         // multiple calls, so this scenario cannot happen in production. This test
         // documents the Rust API behavior when called directly without that guard.
         with_mut_state(|state| {
-            // When report_launch_start() is called multiple times without a guard,
-            // the patch is incorrectly marked as known bad.
-            assert!(
-                state.is_known_bad_patch(1),
-                "Expected patch to be marked bad when report_launch_start() called twice"
+            // No crash was recorded, so the death counts as one with no crash
+            // seen: the patch is kept and tried again, not marked bad.
+            assert!(!state.is_known_bad_patch(1));
+            assert_eq!(state.next_boot_patch().map(|p| p.number), Some(1));
+            assert!(state.currently_booting_patch().is_none());
+            assert_eq!(
+                state.lifecycle().pointers().boot_retries,
+                Some(crate::cache::lifecycle::BootRetries {
+                    patch: 1,
+                    deaths: 1
+                })
             );
-
-            // The next_boot_patch is None because patch was marked as bad
-            assert!(
-                state.next_boot_patch().is_none(),
-                "Expected next_boot_patch to be None after patch marked bad"
-            );
-
             Ok(())
         })?;
 

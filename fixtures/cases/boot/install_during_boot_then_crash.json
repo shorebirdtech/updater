@@ -1,5 +1,5 @@
 {
-  "description": "The update thread installs patch 2 during patch 1's first boot, then the process dies booting 1 (after resumed). The next launch marks 1 Bad and boots 2, the newer install, not the base release.",
+  "description": "The update thread installs patch 2 during patch 1's first boot, then the process crashes booting 1 (after resumed). The next launch marks 1 Bad and boots 2, the newer install, not the base release.",
   "base": {
     "file": "bipatch/text_edit/base.bin"
   },
@@ -176,7 +176,7 @@
       }
     },
     {
-      "call": "restart"
+      "call": "crash"
     },
     {
       "call": "init",
