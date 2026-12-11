@@ -1,5 +1,5 @@
-// cspell:words AAPCS cflags cmdsize cpusubtype cputype dlpi dyld
-// cspell:words EFAULT fomit getpid gprs gregs inproc iovec libsystem
+// cspell:words AAPCS cflags cmdsize cpusubtype cputype dladdr dli dlpi dyld
+// cspell:words EFAULT fbase fomit getpid gprs gregs inproc iovec libsystem
 // cspell:words libunwindstack mbranch mcontext mcsize memsz mprotect ncmds
 // cspell:words nomem nostack phdr phnum readv regs seccomp segname
 // cspell:words sizeofcmds syscall sysconf vaddr vmaddr vmsize xpaclri
@@ -212,7 +212,7 @@ fn walk(
     read_record: unsafe fn(usize) -> Option<(usize, usize)>,
     mut visit: impl FnMut(usize) -> bool,
 ) {
-    if regs.pc == 0 || !visit(regs.pc) {
+    if regs.pc != 0 && !visit(regs.pc) {
         return;
     }
     let Some(mut fp) = regs.fp else {
@@ -684,6 +684,15 @@ mod tests {
     }
 
     #[test]
+    fn walks_callers_when_interrupted_pc_is_null() {
+        let stack = fake_stack(&[0x1004, 0x2008]);
+        assert_eq!(
+            collect(regs_on(&stack, 0), read_test_record),
+            vec![0x1003, 0x2007]
+        );
+    }
+
+    #[test]
     fn stops_on_a_chain_that_does_not_climb_the_stack() {
         let mut stack = fake_stack(&[0x1004, 0x2008, 0x300c]);
         // The second record points back at the first: a loop.
@@ -794,6 +803,18 @@ mod tests {
         let (kind, offset) = classify(own).expect("our own code is in the engine image");
         assert_eq!(kind, CrashImageKind::Engine);
         assert!(offset > 0 && (offset as usize) < own);
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "linux",
+            target_os = "android"
+        ))]
+        {
+            let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+            let ok = unsafe { libc::dladdr(own as *const libc::c_void, &mut info) };
+            assert_ne!(ok, 0);
+            assert_eq!(offset, (own - info.dli_fbase as usize) as u64);
+        }
         // Another function in the same image is measured from the same base.
         let other = classify as *const () as usize;
         let (_, other_offset) = classify(other).unwrap();
