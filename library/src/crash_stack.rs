@@ -3,6 +3,7 @@
 // cspell:words libunwindstack mbranch mcontext mcsize memsz mprotect ncmds
 // cspell:words nomem nostack phdr phnum readv regs seccomp segname
 // cspell:words sizeofcmds syscall sysconf vaddr vmaddr vmsize xpaclri
+// cspell:words blraa blraaz blrab blrabz BLRA insn sigreturn vtable
 //! Async-signal-safe capture of the crashing thread's stack, for the crash
 //! signal handler in `crash_reporting`.
 //!
@@ -34,9 +35,23 @@
 //! Limits, by platform:
 //! - Android's engine is built with `-fomit-frame-pointer` (the Flutter
 //!   buildroot's `common_optimize_on_cflags`), so a walk that enters engine
-//!   code may stop there or skip frames. Dart AOT code always keeps frame
+//!   code may stop there or skip frames. There `x29` is an ordinary register,
+//!   and when it happens to hold a stack address the two words it points at
+//!   look like a frame record. On arm64 a return address is kept only when
+//!   the instruction before it is a call (`BL`, `BLR` or a `BLRA*`), so a
+//!   "record" whose second word is a code pointer of another kind (a function
+//!   or vtable entry, an address inside a function) ends the walk instead of
+//!   adding a frame. A real return address left in a dead stack slot by an
+//!   earlier call still passes, so a walk through engine code can still add a
+//!   frame that isn't on the stack now. Dart AOT code always keeps frame
 //!   pointers, and Apple's arm64 ABI requires them, so Dart frames and iOS
 //!   engine frames walk.
+//! - The check assumes code is readable. Code mapped execute-only would end
+//!   every walk at its first frame. On Linux and Android a crash inside
+//!   another signal handler ends at the kernel's `__kernel_rt_sigreturn`,
+//!   which follows a `nop`, not a call.
+//! - On x86_64 (Linux desktop, Android emulators) calls have several lengths,
+//!   so return addresses aren't checked that way.
 //! - Linux desktop and x64 macOS engines load the snapshot with Dart's own ELF
 //!   loader rather than the platform's, so the walk finds no Dart frames there,
 //!   only engine ones.
@@ -163,21 +178,73 @@ pub unsafe fn capture(
     pc_offsets: &mut [u64; MAX_CRASH_FRAMES],
 ) -> u8 {
     match platform::registers(ucontext) {
-        Some(regs) => capture_from(regs, platform::read_frame_record, image_kinds, pc_offsets),
+        Some(regs) => capture_from(regs, PROCESS_MEMORY, image_kinds, pc_offsets),
         None => 0,
     }
 }
 
-/// [`capture`] from already-read registers, reading frame records with
-/// `read_record`.
+/// How a walk reads the stack and code it passes through. Both reads return
+/// `None` for an address they can't read, never fault.
+#[derive(Clone, Copy)]
+struct Memory {
+    /// The frame record at a frame pointer: the caller's frame pointer, then
+    /// the return address.
+    read_record: unsafe fn(usize) -> Option<(usize, usize)>,
+    /// The 32-bit instruction word at an address.
+    read_instruction: unsafe fn(usize) -> Option<u32>,
+}
+
+/// This process's memory, read through [`platform::read`].
+const PROCESS_MEMORY: Memory = Memory {
+    read_record: read_frame_record,
+    read_instruction,
+};
+
+unsafe fn read_frame_record(fp: usize) -> Option<(usize, usize)> {
+    let mut record = [0usize; 2];
+    platform::read(
+        fp,
+        record.as_mut_ptr().cast(),
+        std::mem::size_of_val(&record),
+    )
+    .then_some((record[0], record[1]))
+}
+
+unsafe fn read_instruction(address: usize) -> Option<u32> {
+    let mut word = 0u32;
+    platform::read(address, (&raw mut word).cast(), std::mem::size_of::<u32>()).then_some(word)
+}
+
+/// Whether `insn` is an arm64 call that leaves its return address in `x30`:
+/// `BL`, `BLR`, or a pointer-authenticating `BLRAA`/`BLRAB` (and their `Z`
+/// forms).
+fn is_arm64_call(insn: u32) -> bool {
+    insn & 0xfc00_0000 == 0x9400_0000 // BL <label>
+        || insn & 0xffff_fc1f == 0xd63f_0000 // BLR <Xn>
+        || insn & 0xffff_f81f == 0xd63f_081f // BLRAAZ, BLRABZ <Xn>
+        || insn & 0xffff_f800 == 0xd73f_0800 // BLRAA, BLRAB <Xn>, <Xm|SP>
+}
+
+/// Whether `ret` follows a call, so it could have been pushed by one. Only
+/// checked on arm64, where every instruction is four bytes.
+fn follows_call(ret: usize, memory: Memory) -> bool {
+    if !cfg!(target_arch = "aarch64") {
+        return true;
+    }
+    ret >= 4
+        && ret.is_multiple_of(4)
+        && unsafe { (memory.read_instruction)(ret - 4) }.is_some_and(is_arm64_call)
+}
+
+/// [`capture`] from already-read registers, reading through `memory`.
 fn capture_from(
     regs: Registers,
-    read_record: unsafe fn(usize) -> Option<(usize, usize)>,
+    memory: Memory,
     image_kinds: &mut [u8; MAX_CRASH_FRAMES],
     pc_offsets: &mut [u64; MAX_CRASH_FRAMES],
 ) -> u8 {
     let mut count = 0usize;
-    walk(regs, read_record, |pc| {
+    walk(regs, memory, |pc| {
         if let Some((kind, offset)) = classify(pc) {
             image_kinds[count] = kind as u8;
             pc_offsets[count] = offset;
@@ -205,13 +272,9 @@ struct Registers {
 /// pointer, then the return address. That holds for arm64 (AAPCS64 and
 /// Apple's ABI), x86_64 (`push rbp; mov rbp, rsp`) and Dart's own frames on
 /// both. Every frame pointer must be word-aligned, above the last one and
-/// within [`MAX_STACK_SPAN`] of the interrupted stack pointer; anything else
-/// ends the walk.
-fn walk(
-    regs: Registers,
-    read_record: unsafe fn(usize) -> Option<(usize, usize)>,
-    mut visit: impl FnMut(usize) -> bool,
-) {
+/// within [`MAX_STACK_SPAN`] of the interrupted stack pointer, and on arm64
+/// every return address must follow a call; anything else ends the walk.
+fn walk(regs: Registers, memory: Memory, mut visit: impl FnMut(usize) -> bool) {
     if regs.pc != 0 && !visit(regs.pc) {
         return;
     }
@@ -227,11 +290,11 @@ fn walk(
         if !on_stack(fp) {
             return;
         }
-        let Some((next_fp, ret)) = (unsafe { read_record(fp) }) else {
+        let Some((next_fp, ret)) = (unsafe { (memory.read_record)(fp) }) else {
             return;
         };
         let ret = strip_pointer_auth(ret);
-        if ret <= 1 || !visit(ret - 1) {
+        if ret <= 1 || !follows_call(ret, memory) || !visit(ret - 1) {
             return;
         }
         if next_fp <= fp {
@@ -271,20 +334,18 @@ mod platform {
     use super::{Images, Registers};
     use std::ffi::CStr;
 
-    /// Reads the frame record at `fp` with `process_vm_readv` on our own
-    /// process, which returns `EFAULT` for an unmapped address instead of
-    /// faulting. libunwindstack reads local memory the same way inside app
+    /// Copies `size` bytes at `address` into `out` with `process_vm_readv` on
+    /// our own process, which returns `EFAULT` for an unmapped address instead
+    /// of faulting. libunwindstack reads local memory the same way inside app
     /// processes, so app seccomp policies allow it. Made as a raw system call:
     /// bionic only has the wrapper from API 23, and 32-bit engines target 21.
-    pub unsafe fn read_frame_record(fp: usize) -> Option<(usize, usize)> {
-        let mut record = [0usize; 2];
-        let size = std::mem::size_of_val(&record);
+    pub unsafe fn read(address: usize, out: *mut u8, size: usize) -> bool {
         let local = libc::iovec {
-            iov_base: record.as_mut_ptr().cast(),
+            iov_base: out.cast(),
             iov_len: size,
         };
         let remote = libc::iovec {
-            iov_base: fp as *mut libc::c_void,
+            iov_base: address as *mut libc::c_void,
             iov_len: size,
         };
         let read = libc::syscall(
@@ -296,7 +357,7 @@ mod platform {
             1 as libc::c_ulong,
             0 as libc::c_ulong,
         );
-        (read == size as libc::c_long).then_some((record[0], record[1]))
+        read == size as libc::c_long
     }
 
     pub unsafe fn registers(ucontext: *mut libc::c_void) -> Option<Registers> {
@@ -472,18 +533,11 @@ mod platform {
         ) -> libc::c_int;
     }
 
-    pub unsafe fn read_frame_record(fp: usize) -> Option<(usize, usize)> {
-        let mut record = [0usize; 2];
-        let size = std::mem::size_of_val(&record);
+    /// Copies `size` bytes at `address` into `out`, or returns false.
+    pub unsafe fn read(address: usize, out: *mut u8, size: usize) -> bool {
         let mut read = 0usize;
-        let result = vm_read_overwrite(
-            mach_task_self_,
-            fp,
-            size,
-            record.as_mut_ptr() as usize,
-            &mut read,
-        );
-        (result == 0 && read == size).then_some((record[0], record[1]))
+        let result = vm_read_overwrite(mach_task_self_, address, size, out as usize, &mut read);
+        result == 0 && read == size
     }
 
     /// The start of Darwin's `ucontext_t` (`sys/_types/_ucontext.h`), up to the
@@ -633,9 +687,19 @@ mod tests {
         Some((*record, *record.add(1)))
     }
 
-    fn collect(regs: Registers, read: unsafe fn(usize) -> Option<(usize, usize)>) -> Vec<usize> {
+    /// Every fake return address follows a `BL`.
+    unsafe fn read_test_call(_address: usize) -> Option<u32> {
+        Some(0x9400_0000)
+    }
+
+    const TEST_MEMORY: Memory = Memory {
+        read_record: read_test_record,
+        read_instruction: read_test_call,
+    };
+
+    fn collect(regs: Registers, memory: Memory) -> Vec<usize> {
         let mut pcs = Vec::new();
-        walk(regs, read, |pc| {
+        walk(regs, memory, |pc| {
             pcs.push(pc);
             true
         });
@@ -678,7 +742,7 @@ mod tests {
         // The interrupted pc is kept as is; each return address becomes the
         // call before it.
         assert_eq!(
-            collect(regs_on(&stack, 0x1000), read_test_record),
+            collect(regs_on(&stack, 0x1000), TEST_MEMORY),
             vec![0x1000, 0x1003, 0x2007, 0x300b]
         );
     }
@@ -687,7 +751,7 @@ mod tests {
     fn walks_callers_when_interrupted_pc_is_null() {
         let stack = fake_stack(&[0x1004, 0x2008]);
         assert_eq!(
-            collect(regs_on(&stack, 0), read_test_record),
+            collect(regs_on(&stack, 0), TEST_MEMORY),
             vec![0x1003, 0x2007]
         );
     }
@@ -698,7 +762,7 @@ mod tests {
         // The second record points back at the first: a loop.
         stack[4] = stack.as_ptr() as usize;
         assert_eq!(
-            collect(regs_on(&stack, 0x1000), read_test_record),
+            collect(regs_on(&stack, 0x1000), TEST_MEMORY),
             vec![0x1000, 0x1003, 0x2007]
         );
     }
@@ -708,18 +772,18 @@ mod tests {
         let stack = fake_stack(&[0x1004]);
         let mut misaligned = regs_on(&stack, 0x1000);
         misaligned.fp = Some(stack.as_ptr() as usize + 1);
-        assert_eq!(collect(misaligned, read_test_record), vec![0x1000]);
+        assert_eq!(collect(misaligned, TEST_MEMORY), vec![0x1000]);
 
         // Below the stack pointer: x29 or rbp used as a general register.
         let mut below = regs_on(&stack, 0x1000);
         below.sp = stack.as_ptr() as usize + WORD;
-        assert_eq!(collect(below, read_test_record), vec![0x1000]);
+        assert_eq!(collect(below, TEST_MEMORY), vec![0x1000]);
 
         // A caller frame pointer far above the stack pointer is never read.
         let mut far = fake_stack(&[0x1004, 0x2008]);
         far[0] = far.as_ptr() as usize + MAX_STACK_SPAN + 64;
         assert_eq!(
-            collect(regs_on(&far, 0x1000), read_test_record),
+            collect(regs_on(&far, 0x1000), TEST_MEMORY),
             vec![0x1000, 0x1003]
         );
     }
@@ -731,7 +795,7 @@ mod tests {
             sp: 0,
             fp: None,
         };
-        assert_eq!(collect(regs, read_test_record), vec![0x1000]);
+        assert_eq!(collect(regs, TEST_MEMORY), vec![0x1000]);
     }
 
     /// Maps two pages, the second inaccessible, and returns the address of
@@ -760,16 +824,13 @@ mod tests {
     fn the_platform_reader_refuses_unreadable_memory_and_reads_readable() {
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
         let mapped = page_then_guard();
-        assert_eq!(unsafe { platform::read_frame_record(16) }, None);
-        assert_eq!(unsafe { platform::read_frame_record(mapped + page) }, None);
+        assert_eq!(unsafe { read_frame_record(16) }, None);
+        assert_eq!(unsafe { read_frame_record(mapped + page) }, None);
         unsafe {
             *(mapped as *mut usize) = 0x1234;
             *((mapped + WORD) as *mut usize) = 0x5678;
         }
-        assert_eq!(
-            unsafe { platform::read_frame_record(mapped) },
-            Some((0x1234, 0x5678))
-        );
+        assert_eq!(unsafe { read_frame_record(mapped) }, Some((0x1234, 0x5678)));
     }
 
     #[test]
@@ -787,7 +848,13 @@ mod tests {
             fp: Some(mapped),
         };
         assert_eq!(
-            collect(regs, platform::read_frame_record),
+            collect(
+                regs,
+                Memory {
+                    read_record: read_frame_record,
+                    read_instruction: read_test_call,
+                }
+            ),
             vec![0x1000, 0x2007]
         );
     }
@@ -877,12 +944,12 @@ mod tests {
         ENGINE.set(Some((0x10_0000, 0x20_0000, 0x10_0000)));
         RELEASE.set(Some((0x40_0000, 0x50_0000, 0x3f_f000)));
         PATCH.set(Some((0x60_0000, 0x70_0000, 0x60_0000)));
-        let stack = fake_stack(&[0x9999, 0x40_1001, 0x60_0101, 0x10_2001]);
+        let stack = fake_stack(&[0x9998, 0x40_1004, 0x60_0104, 0x10_2004]);
         let mut kinds = [0u8; MAX_CRASH_FRAMES];
         let mut offsets = [0u64; MAX_CRASH_FRAMES];
         let count = capture_from(
             regs_on(&stack, 0x10_0040),
-            read_test_record,
+            TEST_MEMORY,
             &mut kinds,
             &mut offsets,
         );
@@ -896,7 +963,7 @@ mod tests {
                 CrashImageKind::Engine as u8,
             ]
         );
-        assert_eq!(&offsets[..4], &[0x40, 0x2000, 0x100, 0x2000]);
+        assert_eq!(&offsets[..4], &[0x40, 0x2003, 0x103, 0x2003]);
         reset_images_for_test();
     }
 
@@ -905,12 +972,12 @@ mod tests {
     fn capture_stops_at_the_frame_limit() {
         reset_images_for_test();
         ENGINE.set(Some((0x10_0000, 0x20_0000, 0x10_0000)));
-        let stack = fake_stack(&[0x10_1001; MAX_CRASH_FRAMES * 2]);
+        let stack = fake_stack(&[0x10_1004; MAX_CRASH_FRAMES * 2]);
         let mut kinds = [0u8; MAX_CRASH_FRAMES];
         let mut offsets = [0u64; MAX_CRASH_FRAMES];
         let count = capture_from(
             regs_on(&stack, 0x10_0040),
-            read_test_record,
+            TEST_MEMORY,
             &mut kinds,
             &mut offsets,
         );
@@ -923,6 +990,103 @@ mod tests {
         let image = ImageRange::new();
         image.set(Some((0x1000, 0x2000, 0x1800)));
         assert_eq!(image.offset_of(0x1100), None);
+    }
+
+    #[test]
+    fn recognizes_arm64_calls() {
+        for call in [
+            0x9400_0000, // bl .
+            0x97ff_ffff, // bl .-4
+            0xd63f_0100, // blr x8
+            0xd63f_03c0, // blr x30
+            0xd63f_081f, // blraaz x0
+            0xd63f_0e3f, // blrabz x17
+            0xd73f_0811, // blraa x0, x17
+            0xd73f_0c11, // blrab x0, x17
+        ] {
+            assert!(is_arm64_call(call), "{call:#x}");
+        }
+        for other in [
+            0x1400_0000, // b .
+            0xd61f_0200, // br x16
+            0xd65f_03c0, // ret
+            0xa9bf_7bfd, // stp x29, x30, [sp, #-16]!
+            0xd503_201f, // nop
+            0x0000_0000,
+        ] {
+            assert!(!is_arm64_call(other), "{other:#x}");
+        }
+    }
+
+    /// A return address with no call before it ends the walk on arm64: a
+    /// frame pointer register reused as a general register in code built
+    /// without frame pointers.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn ends_the_walk_at_a_return_address_not_after_a_call() {
+        unsafe fn call_except_before_0x2008(address: usize) -> Option<u32> {
+            Some(if address == 0x2004 {
+                0xa9bf_7bfd
+            } else {
+                0x9400_0000
+            })
+        }
+        let stack = fake_stack(&[0x1004, 0x2008, 0x300c]);
+        let memory = Memory {
+            read_record: read_test_record,
+            read_instruction: call_except_before_0x2008,
+        };
+        assert_eq!(
+            collect(regs_on(&stack, 0x1000), memory),
+            vec![0x1000, 0x1003]
+        );
+
+        // Unreadable code or a misaligned address ends it too.
+        unsafe fn unreadable(_address: usize) -> Option<u32> {
+            None
+        }
+        let memory = Memory {
+            read_record: read_test_record,
+            read_instruction: unreadable,
+        };
+        assert_eq!(collect(regs_on(&stack, 0x1000), memory), vec![0x1000]);
+        let misaligned = fake_stack(&[0x1006]);
+        assert_eq!(
+            collect(regs_on(&misaligned, 0x1000), TEST_MEMORY),
+            vec![0x1000]
+        );
+    }
+
+    /// The return address of a leaf call, still in `x30`.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(never)]
+    fn own_return_address() -> usize {
+        let lr: usize;
+        unsafe {
+            std::arch::asm!("mov {0}, x30", out(reg) lr, options(nomem, nostack, preserves_flags));
+        }
+        lr
+    }
+
+    /// Reads real code: the instruction before a real return address is a
+    /// call.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn a_real_return_address_follows_a_call() {
+        let ret = strip_pointer_auth(own_return_address());
+        assert!(follows_call(ret, PROCESS_MEMORY), "{ret:#x}");
+        let entry = is_arm64_call as *const () as usize;
+        assert!(unsafe { read_instruction(entry) }.is_some());
+    }
+
+    #[test]
+    fn reads_an_instruction_of_this_process() {
+        let word: u32 = 0xd63f_0100;
+        assert_eq!(
+            unsafe { read_instruction(&word as *const u32 as usize) },
+            Some(0xd63f_0100)
+        );
+        assert_eq!(unsafe { read_instruction(16) }, None);
     }
 
     #[cfg(target_arch = "aarch64")]
