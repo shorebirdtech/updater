@@ -108,10 +108,11 @@ impl ImageRange {
 static ENGINE: ImageRange = ImageRange::new();
 static RELEASE: ImageRange = ImageRange::new();
 static PATCH: ImageRange = ImageRange::new();
+static HOST: ImageRange = ImageRange::new();
 
 /// Looks up where the engine (the image holding this code), the release
-/// snapshot and a loaded patch are mapped, for [`capture`] to read during a
-/// crash.
+/// snapshot, a loaded patch, and the host app binary are mapped, for
+/// [`capture`] to read during a crash.
 ///
 /// Not async-signal-safe: it asks the dynamic loader. Called when crash
 /// capture is armed and again at launch start, by which point the engine has
@@ -121,6 +122,7 @@ pub fn refresh_images() {
     ENGINE.set(images.engine);
     RELEASE.set(images.release);
     PATCH.set(images.patch);
+    HOST.set(images.host);
 }
 
 /// Clears the image table between tests.
@@ -129,14 +131,16 @@ pub fn reset_images_for_test() {
     ENGINE.set(None);
     RELEASE.set(None);
     PATCH.set(None);
+    HOST.set(None);
 }
 
-/// Classifies `pc` as an engine, release or patch frame.
+/// Classifies `pc` as an engine, release, patch, or host frame.
 fn classify(pc: usize) -> Option<(CrashImageKind, u64)> {
     [
         (&ENGINE, CrashImageKind::Engine),
         (&RELEASE, CrashImageKind::Release),
         (&PATCH, CrashImageKind::Vmcode),
+        (&HOST, CrashImageKind::Host),
     ]
     .into_iter()
     .find_map(|(image, kind)| image.offset_of(pc).map(|offset| (kind, offset)))
@@ -148,6 +152,7 @@ struct Images {
     engine: Option<Range>,
     release: Option<Range>,
     patch: Option<Range>,
+    host: Option<Range>,
 }
 
 /// Captures the frames of the thread `ucontext` was saved from into
@@ -373,6 +378,28 @@ mod platform {
         search.images
     }
 
+    /// Whether `name` is an Android app-bundled native library (not the
+    /// engine, Dart AOT snapshot, or NDK C++ runtime).
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    fn is_android_host_so(name: &[u8]) -> bool {
+        name.starts_with(b"/data/app/")
+            && name.ends_with(b".so")
+            && !name.ends_with(b"/libc++_shared.so")
+            && !name.ends_with(b"/libflutter.so")
+            && !name.ends_with(b"/libapp.so")
+    }
+
+    fn is_host_image(name: &[u8]) -> bool {
+        #[cfg(target_os = "android")]
+        {
+            is_android_host_so(name)
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            name.is_empty()
+        }
+    }
+
     unsafe extern "C" fn visit(
         info: *mut libc::dl_phdr_info,
         _size: libc::size_t,
@@ -407,9 +434,34 @@ mod platform {
                 search.images.release = range;
             } else if name.ends_with(b"/dlc.vmcode") {
                 search.images.patch = range;
+            } else if search.images.host.is_none() && is_host_image(name) {
+                search.images.host = range;
             }
         }
         0
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn recognizes_android_host_so_paths() {
+            assert!(super::is_android_host_so(
+                b"/data/app/~~abc==/com.example.app-xyz==/lib/arm64/lib_native.so"
+            ));
+            assert!(super::is_android_host_so(
+                b"/data/app/~~abc==/com.example.app-xyz==/base.apk!/lib/arm64-v8a/lib_host.so"
+            ));
+            assert!(!super::is_android_host_so(
+                b"/data/app/~~abc==/com.example.app-xyz==/lib/arm64/libapp.so"
+            ));
+            assert!(!super::is_android_host_so(
+                b"/data/app/~~abc==/com.example.app-xyz==/lib/arm64/libflutter.so"
+            ));
+            assert!(!super::is_android_host_so(
+                b"/data/app/~~abc==/com.example.app-xyz==/lib/arm64/libc++_shared.so"
+            ));
+            assert!(!super::is_android_host_so(b"/system/lib64/libc.so"));
+        }
     }
 }
 
@@ -422,6 +474,7 @@ mod platform {
     // crate; the few used here are declared directly rather than adding a
     // dependency to every app.
     const MH_MAGIC_64: u32 = 0xfeed_facf;
+    const MH_EXECUTE: u32 = 0x2;
     const LC_SEGMENT_64: u32 = 0x19;
 
     /// `struct mach_header_64` (`mach-o/loader.h`).
@@ -580,19 +633,24 @@ mod platform {
         name.ends_with(b"/App") && name.windows(15).any(|w| w == b"/App.framework/")
     }
 
-    /// Finds the engine (the image holding `own_address`) and the release
-    /// (`App.framework`) among the images dyld has loaded, each measured from
-    /// its header. An arm64 patch is interpreted, so it has no native frames
-    /// to find.
+    /// Finds the engine (the image holding `own_address`), the host executable
+    /// (`MH_EXECUTE`, e.g. `Runner`), and the release (`App.framework`) among
+    /// the images dyld has loaded, each measured from its header. An arm64
+    /// patch is interpreted, so it has no native frames to find.
     pub fn find_images(own_address: usize) -> Images {
         let mut images = Images::default();
         unsafe {
             for index in 0.._dyld_image_count() {
-                let Some(range) = text_range(_dyld_get_image_header(index)) else {
+                let header = _dyld_get_image_header(index);
+                let Some(range) = text_range(header) else {
                     continue;
                 };
                 if (range.0..range.1).contains(&own_address) {
                     images.engine = Some(range);
+                    continue;
+                }
+                if (*header).filetype == MH_EXECUTE {
+                    images.host = Some(range);
                     continue;
                 }
                 let name = _dyld_get_image_name(index);
@@ -618,6 +676,18 @@ mod platform {
             assert!(!super::is_release(
                 b"/Runner.app/Frameworks/MyApp.framework/App"
             ));
+        }
+
+        #[test]
+        fn finds_host_executable_when_own_address_is_in_another_image() {
+            let images = super::find_images(0);
+            assert!(images.engine.is_none());
+            let (start, end, base) = images.host.expect("MH_EXECUTE image should be found");
+            assert_eq!(base, start);
+            assert!(end > start);
+            let fn_addr =
+                finds_host_executable_when_own_address_is_in_another_image as *const () as usize;
+            assert!((start..end).contains(&fn_addr));
         }
     }
 }
@@ -872,12 +942,13 @@ mod tests {
 
     #[test]
     #[serial]
-    fn capture_keeps_engine_release_and_patch_frames() {
+    fn capture_keeps_engine_release_patch_and_host_frames() {
         reset_images_for_test();
         ENGINE.set(Some((0x10_0000, 0x20_0000, 0x10_0000)));
         RELEASE.set(Some((0x40_0000, 0x50_0000, 0x3f_f000)));
         PATCH.set(Some((0x60_0000, 0x70_0000, 0x60_0000)));
-        let stack = fake_stack(&[0x9999, 0x40_1001, 0x60_0101, 0x10_2001]);
+        HOST.set(Some((0x80_0000, 0x90_0000, 0x80_0000)));
+        let stack = fake_stack(&[0x9999, 0x40_1001, 0x60_0101, 0x80_0201, 0x10_2001]);
         let mut kinds = [0u8; MAX_CRASH_FRAMES];
         let mut offsets = [0u64; MAX_CRASH_FRAMES];
         let count = capture_from(
@@ -886,17 +957,18 @@ mod tests {
             &mut kinds,
             &mut offsets,
         );
-        assert_eq!(count, 4);
+        assert_eq!(count, 5);
         assert_eq!(
-            &kinds[..4],
+            &kinds[..5],
             &[
                 CrashImageKind::Engine as u8,
                 CrashImageKind::Release as u8,
                 CrashImageKind::Vmcode as u8,
+                CrashImageKind::Host as u8,
                 CrashImageKind::Engine as u8,
             ]
         );
-        assert_eq!(&offsets[..4], &[0x40, 0x2000, 0x100, 0x2000]);
+        assert_eq!(&offsets[..5], &[0x40, 0x2000, 0x100, 0x200, 0x2000]);
         reset_images_for_test();
     }
 
