@@ -12,6 +12,8 @@ pub mod c_api;
 mod cache;
 mod config;
 mod crash_reporting;
+#[cfg(unix)]
+mod crash_stack;
 mod engine_callbacks;
 mod events;
 mod file_errors;

@@ -126,6 +126,8 @@ words:
   - subosito
   - subpackages
   - swiftpm
+  - symbolicate
+  - symbolicates
   - symbolication
   - tombstoned
   - tombstoning
