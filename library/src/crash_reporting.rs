@@ -5,27 +5,31 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicI32;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-/// Maximum stack frames captured per crash report (16 * 8 = 128 bytes of PCs).
-pub const MAX_CRASH_FRAMES: usize = 16;
+/// Maximum stack frames captured per crash report (64 * 8 = 512 bytes of PCs).
+pub const MAX_CRASH_FRAMES: usize = 64;
 
 /// Magic header for on-disk `pending_crash.bin` (`SBCR`).
 const CRASH_MAGIC: [u8; 4] = *b"SBCR";
 const CRASH_RECORD_VERSION: u8 = 1;
+
+const IMAGE_KINDS_OFFSET: usize = 16;
+const PC_OFFSETS_OFFSET: usize = IMAGE_KINDS_OFFSET + MAX_CRASH_FRAMES;
+const TIMESTAMP_OFFSET: usize = PC_OFFSETS_OFFSET + (MAX_CRASH_FRAMES * 8);
 
 /// Fixed byte size of an `SBCR` v1 binary crash record on disk.
 ///
 /// Layout (little-endian):
 /// - `0..4`: magic `"SBCR"`
 /// - `4`: version (`1`)
-/// - `5`: `frame_count` (`0..=16`)
+/// - `5`: `frame_count` (`0..=64`)
 /// - `6`: `signal` (`u8`, `0` for Dart exceptions)
 /// - `7`: reserved (`0`)
 /// - `8..12`: `patch_number` (`u32`, `0` for base release)
 /// - `12..16`: `exception_class_id` (`i32`, `0` when absent)
-/// - `16..32`: `image_kinds` (`[u8; 16]`)
-/// - `32..160`: `pc_offsets` (`[u64; 16]`)
-/// - `160..168`: `timestamp` (`u64`, Unix seconds, `0` when unavailable)
-pub const CRASH_RECORD_SIZE: usize = 168;
+/// - `16..80`: `image_kinds` (`[u8; 64]`)
+/// - `80..592`: `pc_offsets` (`[u64; 64]`)
+/// - `592..600`: `timestamp` (`u64`, Unix seconds, `0` when unavailable)
+pub const CRASH_RECORD_SIZE: usize = TIMESTAMP_OFFSET + 8;
 
 /// File name under `app_storage_dir` for the pre-opened crash record.
 pub const PENDING_CRASH_FILE_NAME: &str = "pending_crash.bin";
@@ -77,6 +81,7 @@ pub enum CrashImageKind {
     Release = 1,
     Vmcode = 2,
     Engine = 3,
+    Host = 4,
 }
 
 impl CrashImageKind {
@@ -85,6 +90,7 @@ impl CrashImageKind {
             1 => Some(Self::Release),
             2 => Some(Self::Vmcode),
             3 => Some(Self::Engine),
+            4 => Some(Self::Host),
             _ => None,
         }
     }
@@ -120,12 +126,12 @@ impl CrashRecordV1 {
         buf[7] = 0;
         buf[8..12].copy_from_slice(&self.patch_number.to_le_bytes());
         buf[12..16].copy_from_slice(&self.exception_class_id.to_le_bytes());
-        buf[16..32].copy_from_slice(&self.image_kinds);
+        buf[IMAGE_KINDS_OFFSET..PC_OFFSETS_OFFSET].copy_from_slice(&self.image_kinds);
         for (i, pc) in self.pc_offsets.iter().enumerate() {
-            let off = 32 + (i * 8);
+            let off = PC_OFFSETS_OFFSET + (i * 8);
             buf[off..off + 8].copy_from_slice(&pc.to_le_bytes());
         }
-        buf[160..168].copy_from_slice(&self.timestamp.to_le_bytes());
+        buf[TIMESTAMP_OFFSET..CRASH_RECORD_SIZE].copy_from_slice(&self.timestamp.to_le_bytes());
         buf
     }
 
@@ -141,13 +147,14 @@ impl CrashRecordV1 {
         let patch_number = u32::from_le_bytes(buf[8..12].try_into().ok()?);
         let exception_class_id = i32::from_le_bytes(buf[12..16].try_into().ok()?);
         let mut image_kinds = [0u8; MAX_CRASH_FRAMES];
-        image_kinds.copy_from_slice(&buf[16..32]);
+        image_kinds.copy_from_slice(&buf[IMAGE_KINDS_OFFSET..PC_OFFSETS_OFFSET]);
         let mut pc_offsets = [0u64; MAX_CRASH_FRAMES];
         for (i, slot) in pc_offsets.iter_mut().enumerate() {
-            let off = 32 + (i * 8);
+            let off = PC_OFFSETS_OFFSET + (i * 8);
             *slot = u64::from_le_bytes(buf[off..off + 8].try_into().ok()?);
         }
-        let timestamp = u64::from_le_bytes(buf[160..168].try_into().ok()?);
+        let timestamp =
+            u64::from_le_bytes(buf[TIMESTAMP_OFFSET..CRASH_RECORD_SIZE].try_into().ok()?);
         Some(Self {
             patch_number,
             exception_class_id,
@@ -222,6 +229,18 @@ pub fn set_active_patch_number(patch_number: u32) {
 /// Returns whether crash capture is currently armed.
 pub fn is_armed() -> bool {
     CRASH_CAPTURE_ENABLED.load(Ordering::Acquire)
+}
+
+/// Returns whether crash capture is armed or intentionally paused while an
+/// add-to-app engine has not launched Dart yet.
+pub fn is_armed_or_paused() -> bool {
+    if is_armed() {
+        return true;
+    }
+    CAPTURE_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .paused
 }
 
 /// Pre-opens `{storage_dir}/pending_crash.bin` for async-signal-safe writes and
@@ -692,6 +711,7 @@ mod tests {
         };
 
         let bytes = record.to_bytes();
+        assert_eq!(bytes.len(), 600);
         assert_eq!(bytes.len(), CRASH_RECORD_SIZE);
         let decoded = CrashRecordV1::from_bytes(&bytes).expect("valid SBCR v1");
         assert_eq!(decoded, record);
@@ -722,6 +742,46 @@ mod tests {
         let mut other_pc = decoded.clone();
         other_pc.pc_offsets[0] = 0x400c;
         assert_ne!(h1, other_pc.dedup_hash("1.2.3+4"));
+    }
+
+    #[test]
+    fn round_trips_64_frames_and_host_image_kind() {
+        let mut image_kinds = [0u8; MAX_CRASH_FRAMES];
+        let mut pc_offsets = [0u64; MAX_CRASH_FRAMES];
+        for i in 0..MAX_CRASH_FRAMES {
+            image_kinds[i] = if i % 4 == 3 {
+                CrashImageKind::Host as u8
+            } else {
+                (i % 3 + 1) as u8
+            };
+            pc_offsets[i] = 0x1000 + (i as u64) * 4;
+        }
+        let record = CrashRecordV1 {
+            patch_number: 1,
+            exception_class_id: 0,
+            signal: 11,
+            frame_count: MAX_CRASH_FRAMES as u8,
+            image_kinds,
+            pc_offsets,
+            timestamp: 1_700_000_064,
+        };
+        let bytes = record.to_bytes();
+        assert_eq!(bytes.len(), 600);
+        let decoded = CrashRecordV1::from_bytes(&bytes).expect("valid 64-frame SBCR v1");
+        assert_eq!(decoded, record);
+        let frames = decoded.frames();
+        assert_eq!(frames.len(), 64);
+        assert_eq!(frames[3].image_kind, CrashImageKind::Host);
+        assert_eq!(frames[63].image_kind, CrashImageKind::Host);
+        assert_eq!(frames[63].pc_offset, 0x1000 + 63 * 4);
+        assert_eq!(
+            serde_json::to_string(&CrashImageKind::Host).unwrap(),
+            "\"host\""
+        );
+        assert_eq!(
+            serde_json::from_str::<CrashImageKind>("\"host\"").unwrap(),
+            CrashImageKind::Host
+        );
     }
 
     #[test]

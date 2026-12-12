@@ -398,20 +398,33 @@ fn client_id_regenerated_event(
 /// The engine calls this when the app's protected files become readable
 /// (iOS `UIApplicationProtectedDataDidBecomeAvailable`, and on entering the
 /// foreground, which needs an unlocked device). If a read failed earlier in
-/// this process, loads the state, which queues the report, and sends the
-/// queue on its own thread. Otherwise does nothing, so it is cheap to call on
-/// every foreground. The engine reads the state only at launch, and an app
-/// that leaves updating to the engine makes no later call, so without this a
-/// process launched before first unlock never reports.
+/// this process or crash reporting is enabled but not yet armed, loads the
+/// state, harvests any `pending_crash.bin`, arms crash capture, and flushes
+/// queued events and crash reports on a background thread. Otherwise does
+/// nothing, so it is cheap to call on every foreground.
 pub fn protected_data_available() {
-    let pending = UNREADABLE_STATE
+    let pending_unreadable = UNREADABLE_STATE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .is_some();
-    if !pending {
+    let needs_crash_init = with_config(|config| {
+        Ok(config.crash_reporting && !crate::crash_reporting::is_armed_or_paused())
+    })
+    .unwrap_or(false);
+    if !pending_unreadable && !needs_crash_init {
         return;
     }
-    if with_state(|_| Ok(())).is_ok() {
+    let should_flush = with_config(|config| {
+        let (_lock, mut state) = load_state(config)?;
+        let has_pending_crash = if !config.crash_reporting || !crate::crash_reporting::is_armed() {
+            sync_crash_reporting(config, &mut state)
+        } else {
+            false
+        };
+        Ok(pending_unreadable || has_pending_crash)
+    })
+    .unwrap_or(false);
+    if should_flush {
         spawn_event_flush();
     }
 }
@@ -533,26 +546,7 @@ pub fn handle_prior_boot_failure_if_necessary() -> Result<(), InitError> {
             ))?;
         }
         state.lifecycle().cleanup_unreferenced_patch_dirs();
-
-        if config.crash_reporting {
-            if let Some(record) = crate::crash_reporting::take_pending_crash(&config.storage_dir) {
-                if let Some(report) =
-                    crate::network::CreateCrashReportRequest::from_record(config, &record)
-                {
-                    if !state.has_reported_crash(&report.dedup_hash) {
-                        if let Err(err) = state.set_pending_crash_report(Some(report)) {
-                            shorebird_warn!("Failed to persist pending crash report: {:?}", err);
-                        }
-                    }
-                }
-            }
-            crate::crash_reporting::arm(&config.storage_dir);
-        } else {
-            crate::crash_reporting::disarm(&config.storage_dir);
-            if let Err(err) = state.set_pending_crash_report(None) {
-                shorebird_warn!("Failed to clear pending crash report: {:?}", err);
-            }
-        }
+        sync_crash_reporting(config, &mut state);
 
         Ok(())
     })
@@ -560,6 +554,33 @@ pub fn handle_prior_boot_failure_if_necessary() -> Result<(), InitError> {
         shorebird_error!("Failed to clean up after a failed patch: {:?}", e);
         InitError::FailedToCleanUpFailedPatch
     })
+}
+
+/// Harvests any `pending_crash.bin` left by a prior launch and arms crash
+/// capture when enabled, or disarms and clears any pending crash report when
+/// disabled. Returns true if a pending crash report is ready to upload.
+fn sync_crash_reporting(config: &UpdateConfig, state: &mut UpdaterState) -> bool {
+    if config.crash_reporting {
+        if let Some(record) = crate::crash_reporting::take_pending_crash(&config.storage_dir) {
+            if let Some(report) =
+                crate::network::CreateCrashReportRequest::from_record(config, &record)
+            {
+                if !state.has_reported_crash(&report.dedup_hash) {
+                    if let Err(err) = state.set_pending_crash_report(Some(report)) {
+                        shorebird_warn!("Failed to persist pending crash report: {:?}", err);
+                    }
+                }
+            }
+        }
+        crate::crash_reporting::arm(&config.storage_dir);
+        state.pending_crash_report().is_some()
+    } else {
+        crate::crash_reporting::disarm(&config.storage_dir);
+        if let Err(err) = state.set_pending_crash_report(None) {
+            shorebird_warn!("Failed to clear pending crash report: {:?}", err);
+        }
+        false
+    }
 }
 
 /// Whether the auto-update flag is set to true in the config.
@@ -6529,6 +6550,107 @@ mod unreadable_state_tests {
             assert_eq!(state.copy_events(10).len(), 1);
             Ok(())
         })?;
+        Ok(())
+    }
+
+    #[serial]
+    #[test]
+    fn protected_data_available_harvests_pending_crash_and_arms_capture() -> anyhow::Result<()> {
+        use crate::updater::tests::FakeExternalFileProvider;
+        let tmp_dir = TempDir::new().unwrap();
+        testing_reset_config();
+        crate::crash_reporting::reset_for_test();
+
+        // Seed a valid state.json, then make it unreadable to simulate an iOS
+        // launch before first unlock.
+        init_for_testing(&tmp_dir, None);
+        let saved = make_state_unreadable(&tmp_dir);
+
+        // Leave a pending_crash.bin from a prior launch.
+        let mut image_kinds = [0u8; crate::crash_reporting::MAX_CRASH_FRAMES];
+        let mut pc_offsets = [0u64; crate::crash_reporting::MAX_CRASH_FRAMES];
+        image_kinds[0] = crate::crash_reporting::CrashImageKind::Host as u8;
+        pc_offsets[0] = 0x2040;
+        let prior_crash = crate::crash_reporting::CrashRecordV1 {
+            patch_number: 0,
+            exception_class_id: 0,
+            signal: 11,
+            frame_count: 1,
+            image_kinds,
+            pc_offsets,
+            timestamp: 1_700_000_001,
+        };
+        std::fs::write(
+            crate::crash_reporting::pending_crash_path(tmp_dir.path()),
+            prior_crash.to_bytes(),
+        )?;
+
+        testing_reset_config();
+        crate::crash_reporting::reset_for_test();
+        let cache_dir = tmp_dir.path().to_str().unwrap().to_string();
+        let libapp_path = tmp_dir
+            .path()
+            .join("lib/arch/libapp.so")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let init_result = crate::init(
+            crate::AppConfig {
+                app_storage_dir: cache_dir.clone(),
+                code_cache_dir: cache_dir,
+                release_version: "1.0.0+1".to_string(),
+                host_bundle_id: None,
+                original_libapp_paths: vec![libapp_path],
+            },
+            Box::new(FakeExternalFileProvider {}),
+            "app_id: 1234\ncrash_reporting: true\n",
+        );
+        assert_eq!(init_result, Err(InitError::FailedToCleanUpFailedPatch));
+        assert!(!crate::crash_reporting::is_armed());
+
+        // Offline so the background flush leaves the harvested report persisted.
+        crate::network::testing_set_network_hooks(
+            |_, _| panic!("unexpected patch check"),
+            crate::network::UNEXPECTED_DOWNLOAD,
+            |_, _| anyhow::bail!("offline"),
+        );
+
+        // Still locked: stays disarmed and leaves pending_crash.bin untouched.
+        protected_data_available();
+        assert!(!crate::crash_reporting::is_armed());
+        assert!(crate::crash_reporting::pending_crash_path(tmp_dir.path()).exists());
+
+        // Unlocked: harvests pending_crash.bin into state and arms capture.
+        make_state_readable(&tmp_dir, saved);
+        protected_data_available();
+        testing_wait_for_event_flushes();
+        assert!(crate::crash_reporting::is_armed());
+
+        let pending = with_state(|state| Ok(state.pending_crash_report().cloned()))?
+            .expect("pending crash should be harvested into state");
+        assert_eq!(
+            pending.frames,
+            vec![crate::crash_reporting::CrashFramePayload {
+                image_kind: crate::crash_reporting::CrashImageKind::Host,
+                pc_offset: 0x2040,
+            }]
+        );
+
+        // Calling protected_data_available() again once armed is a no-op and
+        // does not disturb a new crash written during this launch.
+        crate::crash_reporting::report_crash_from_c_api(
+            99,
+            0,
+            1,
+            &[crate::crash_reporting::CrashImageKind::Release as u8],
+            &[0x4080],
+        );
+        protected_data_available();
+        let current = crate::crash_reporting::take_pending_crash(tmp_dir.path())
+            .expect("in-process crash record should remain intact");
+        assert_eq!(current.exception_class_id, 99);
+
+        crate::crash_reporting::reset_for_test();
         Ok(())
     }
 
