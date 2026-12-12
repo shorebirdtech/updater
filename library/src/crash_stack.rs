@@ -3,7 +3,7 @@
 // cspell:words libunwindstack mbranch mcontext mcsize memsz mprotect ncmds
 // cspell:words nomem nostack phdr phnum readv regs seccomp segname
 // cspell:words sizeofcmds syscall sysconf vaddr vmaddr vmsize xpaclri
-// cspell:words blraa blraaz blrab blrabz BLRA insn
+// cspell:words blraa blraaz blrab blrabz BLRA insn sigreturn vtable
 //! Async-signal-safe capture of the crashing thread's stack, for the crash
 //! signal handler in `crash_reporting`.
 //!
@@ -38,10 +38,18 @@
 //!   code may stop there or skip frames. There `x29` is an ordinary register,
 //!   and when it happens to hold a stack address the two words it points at
 //!   look like a frame record. On arm64 a return address is kept only when
-//!   the instruction before it is a call (`BL`, `BLR` or a `BLRA*`), so such
-//!   a record ends the walk instead of adding a frame that was never called. Dart AOT code
-//!   always keeps frame pointers, and Apple's arm64 ABI requires them, so
-//!   Dart frames and iOS engine frames walk.
+//!   the instruction before it is a call (`BL`, `BLR` or a `BLRA*`), so a
+//!   "record" whose second word is a code pointer of another kind (a function
+//!   or vtable entry, an address inside a function) ends the walk instead of
+//!   adding a frame. A real return address left in a dead stack slot by an
+//!   earlier call still passes, so a walk through engine code can still add a
+//!   frame that isn't on the stack now. Dart AOT code always keeps frame
+//!   pointers, and Apple's arm64 ABI requires them, so Dart frames and iOS
+//!   engine frames walk.
+//! - The check assumes code is readable. Code mapped execute-only would end
+//!   every walk at its first frame. On Linux and Android a crash inside
+//!   another signal handler ends at the kernel's `__kernel_rt_sigreturn`,
+//!   which follows a `nop`, not a call.
 //! - On x86_64 (Linux desktop, Android emulators) calls have several lengths,
 //!   so return addresses aren't checked that way.
 //! - Linux desktop and x64 macOS engines load the snapshot with Dart's own ELF
@@ -228,8 +236,7 @@ fn follows_call(ret: usize, memory: Memory) -> bool {
         && unsafe { (memory.read_instruction)(ret - 4) }.is_some_and(is_arm64_call)
 }
 
-/// [`capture`] from already-read registers, reading frame records with
-/// `read_record`.
+/// [`capture`] from already-read registers, reading through `memory`.
 fn capture_from(
     regs: Registers,
     memory: Memory,
@@ -1048,6 +1055,28 @@ mod tests {
             collect(regs_on(&misaligned, 0x1000), TEST_MEMORY),
             vec![0x1000]
         );
+    }
+
+    /// The return address of a leaf call, still in `x30`.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(never)]
+    fn own_return_address() -> usize {
+        let lr: usize;
+        unsafe {
+            std::arch::asm!("mov {0}, x30", out(reg) lr, options(nomem, nostack, preserves_flags));
+        }
+        lr
+    }
+
+    /// Reads real code: the instruction before a real return address is a
+    /// call.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn a_real_return_address_follows_a_call() {
+        let ret = strip_pointer_auth(own_return_address());
+        assert!(follows_call(ret, PROCESS_MEMORY), "{ret:#x}");
+        let entry = is_arm64_call as *const () as usize;
+        assert!(unsafe { read_instruction(entry) }.is_some());
     }
 
     #[test]
