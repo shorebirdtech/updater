@@ -3,7 +3,7 @@
 // cspell:words libunwindstack mbranch mcontext mcsize memsz mprotect ncmds
 // cspell:words nomem nostack phdr phnum readv regs seccomp segname
 // cspell:words sizeofcmds syscall sysconf vaddr vmaddr vmsize xpaclri
-// cspell:words blraa blraaz blrab blrabz BLRA insn sigreturn vtable
+// cspell:words blraa blraaz blrab blrabz BLRA adrp insn sigreturn vtable
 //! Async-signal-safe capture of the crashing thread's stack, for the crash
 //! signal handler in `crash_reporting`.
 //!
@@ -38,12 +38,12 @@
 //!   code may stop there or skip frames. There `x29` is an ordinary register,
 //!   and when it happens to hold a stack address the two words it points at
 //!   look like a frame record. On arm64 a return address is kept only when
-//!   the instruction before it is a call (`BL`, `BLR` or a `BLRA*`), so a
-//!   "record" whose second word is a code pointer of another kind (a function
-//!   or vtable entry, an address inside a function) ends the walk instead of
-//!   adding a frame. A real return address left in a dead stack slot by an
-//!   earlier call still passes, so a walk through engine code can still add a
-//!   frame that isn't on the stack now. Dart AOT code always keeps frame
+//!   the instruction before it is a call (`BL`, `BLR`, `BLRA*`, or Dart's FFI
+//!   exit frame `ADR <Xd>, #4`), so a "record" whose second word is a code
+//!   pointer of another kind (a function or vtable entry, an address inside a
+//!   function) ends the walk instead of adding a frame. A real return address
+//!   left in a dead stack slot by an earlier call still passes, so a walk
+//!   through engine code can still add a frame that isn't on the stack now. Dart AOT code always keeps frame
 //!   pointers, and Apple's arm64 ABI requires them, so Dart frames and iOS
 //!   engine frames walk.
 //! - The check assumes code is readable. Code mapped execute-only would end
@@ -220,14 +220,16 @@ unsafe fn read_instruction(address: usize) -> Option<u32> {
     platform::read(address, (&raw mut word).cast(), std::mem::size_of::<u32>()).then_some(word)
 }
 
-/// Whether `insn` is an arm64 call that leaves its return address in `x30`:
-/// `BL`, `BLR`, or a pointer-authenticating `BLRAA`/`BLRAB` (and their `Z`
-/// forms).
+/// Whether `insn` is an arm64 call that leaves its return address in `x30`
+/// (`BL`, `BLR`, or a pointer-authenticating `BLRAA`/`BLRAB` and their `Z`
+/// forms), or `ADR <Xd>, #4`, which Dart's arm64 FFI exit frame uses to
+/// compute the saved return address of the instruction right after it.
 fn is_arm64_call(insn: u32) -> bool {
     insn & 0xfc00_0000 == 0x9400_0000 // BL <label>
         || insn & 0xffff_fc1f == 0xd63f_0000 // BLR <Xn>
         || insn & 0xffff_f81f == 0xd63f_081f // BLRAAZ, BLRABZ <Xn>
         || insn & 0xffff_f800 == 0xd73f_0800 // BLRAA, BLRAB <Xn>, <Xm|SP>
+        || insn & 0xffff_ffe0 == 0x1000_0020 // ADR <Xd>, #4 (Dart FFI exit frame)
 }
 
 /// Whether `ret` follows a call, so it could have been pushed by one. Only
@@ -1075,6 +1077,9 @@ mod tests {
             0xd63f_0e3f, // blrabz x17
             0xd73f_0811, // blraa x0, x17
             0xd73f_0c11, // blrab x0, x17
+            0x1000_0020, // adr x0, #4
+            0x1000_0030, // adr x16, #4
+            0x1000_003e, // adr x30, #4
         ] {
             assert!(is_arm64_call(call), "{call:#x}");
         }
@@ -1084,10 +1089,55 @@ mod tests {
             0xd65f_03c0, // ret
             0xa9bf_7bfd, // stp x29, x30, [sp, #-16]!
             0xd503_201f, // nop
+            0x1000_0000, // adr x0, #0
+            0x1000_0040, // adr x0, #8
+            0x3000_0020, // adr x0, #5
+            0x9000_0020, // adrp x0, #0x1000
             0x0000_0000,
         ] {
             assert!(!is_arm64_call(other), "{other:#x}");
         }
+    }
+
+    /// Dart's arm64 FFI trampoline builds an exit frame whose saved return
+    /// address immediately follows `adr <Xd>, #4`; the walker must continue
+    /// past that frame to reach the Dart callers above it.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn walks_through_dart_ffi_exit_frame_adr() {
+        unsafe fn ffi_exit_frame_code(address: usize) -> Option<u32> {
+            Some(if address == 0x2004 {
+                0x1000_003e // adr x30, #4
+            } else {
+                0x9400_0000 // bl .
+            })
+        }
+        let stack = fake_stack(&[0x1004, 0x2008, 0x300c]);
+        let memory = Memory {
+            read_record: read_test_record,
+            read_instruction: ffi_exit_frame_code,
+        };
+        assert_eq!(
+            collect(regs_on(&stack, 0x1000), memory),
+            vec![0x1000, 0x1003, 0x2007, 0x300b]
+        );
+
+        // An adr with any offset other than #4 still ends the walk.
+        unsafe fn non_exit_adr_code(address: usize) -> Option<u32> {
+            Some(if address == 0x2004 {
+                0x1000_0040 // adr x0, #8
+            } else {
+                0x9400_0000 // bl .
+            })
+        }
+        let memory = Memory {
+            read_record: read_test_record,
+            read_instruction: non_exit_adr_code,
+        };
+        assert_eq!(
+            collect(regs_on(&stack, 0x1000), memory),
+            vec![0x1000, 0x1003]
+        );
     }
 
     /// A return address with no call before it ends the walk on arm64: a
