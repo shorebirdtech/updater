@@ -1,9 +1,10 @@
+// cspell:words errno ftruncate seqlock
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
-use std::sync::atomic::AtomicI32;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+#[cfg(unix)]
+use std::sync::atomic::{AtomicI32, AtomicUsize};
 
 /// Maximum stack frames captured per crash report (64 * 8 = 512 bytes of PCs).
 pub const MAX_CRASH_FRAMES: usize = 64;
@@ -46,6 +47,12 @@ static EXPLICIT_CRASH_RECORDED: AtomicBool = AtomicBool::new(false);
 /// Pre-opened file descriptor for async-signal-safe `SBCR` v1 writes on Unix.
 #[cfg(unix)]
 static CRASH_FD: AtomicI32 = AtomicI32::new(-1);
+
+/// Seqlock generation counter for `pending_crash.bin` writes and recovery
+/// truncations. Odd values indicate an operation in progress; even values are
+/// quiescent generations.
+#[cfg(unix)]
+static CRASH_RECORD_GEN: AtomicUsize = AtomicUsize::new(0);
 
 /// Active patch number (0 = base release) for async-signal-safe reads.
 static ACTIVE_PATCH_NUMBER: AtomicU32 = AtomicU32::new(0);
@@ -296,6 +303,7 @@ fn arm_locked(state: &mut CaptureState, storage_dir: &Path) {
                 use std::os::unix::io::IntoRawFd;
                 let new_fd = file.into_raw_fd();
                 let old_fd = CRASH_FD.swap(new_fd, Ordering::AcqRel);
+                CRASH_RECORD_GEN.fetch_add(2, Ordering::AcqRel);
                 if old_fd >= 0 {
                     unsafe { libc::close(old_fd) };
                 }
@@ -351,6 +359,7 @@ fn disarm_locked(state: &mut CaptureState, storage_dir: Option<&Path>) {
     #[cfg(unix)]
     {
         let old_fd = CRASH_FD.swap(-1, Ordering::AcqRel);
+        CRASH_RECORD_GEN.fetch_add(2, Ordering::AcqRel);
         if old_fd >= 0 {
             unsafe { libc::close(old_fd) };
         }
@@ -375,6 +384,7 @@ pub fn reset_for_test() {
     #[cfg(unix)]
     {
         let old_fd = CRASH_FD.swap(-1, Ordering::AcqRel);
+        CRASH_RECORD_GEN.store(0, Ordering::Release);
         if old_fd >= 0 {
             unsafe { libc::close(old_fd) };
         }
@@ -425,10 +435,12 @@ fn write_record_to_fd(record: &CrashRecordV1) {
     {
         let fd = CRASH_FD.load(Ordering::Acquire);
         if fd >= 0 {
+            CRASH_RECORD_GEN.fetch_add(1, Ordering::AcqRel);
             unsafe {
                 libc::lseek(fd, 0, libc::SEEK_SET);
                 libc::write(fd, bytes.as_ptr().cast(), bytes.len());
             }
+            CRASH_RECORD_GEN.fetch_add(1, Ordering::AcqRel);
         }
     }
     #[cfg(not(unix))]
@@ -509,17 +521,65 @@ mod unix_signals {
         });
     }
 
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    unsafe fn errno_ptr() -> *mut libc::c_int {
+        libc::__error()
+    }
+
+    #[cfg(target_os = "android")]
+    unsafe fn errno_ptr() -> *mut libc::c_int {
+        libc::__errno()
+    }
+
+    #[cfg(target_os = "linux")]
+    unsafe fn errno_ptr() -> *mut libc::c_int {
+        libc::__errno_location()
+    }
+
+    pub(super) unsafe fn get_errno() -> libc::c_int {
+        *errno_ptr()
+    }
+
+    pub(super) unsafe fn set_errno(val: libc::c_int) {
+        *errno_ptr() = val;
+    }
+
+    struct ErrnoGuard(libc::c_int);
+
+    impl ErrnoGuard {
+        unsafe fn save() -> Self {
+            Self(get_errno())
+        }
+
+        unsafe fn restore(&self) {
+            set_errno(self.0);
+        }
+    }
+
+    impl Drop for ErrnoGuard {
+        fn drop(&mut self) {
+            unsafe { set_errno(self.0) };
+        }
+    }
+
     /// Writes a record of signal `sig` with the crashing thread's stack,
     /// walked from `ucontext` (null records no frames).
-    pub(super) fn write_signal_record(sig: libc::c_int, ucontext: *mut libc::c_void) {
+    ///
+    /// Returns the even seqlock generation of this write when no other write or
+    /// truncation overlapped it, so a recovering handler can safely truncate
+    /// only its own record.
+    pub(super) fn write_signal_record(
+        sig: libc::c_int,
+        ucontext: *mut libc::c_void,
+    ) -> Option<usize> {
         if !CRASH_CAPTURE_ENABLED.load(Ordering::Acquire)
             || EXPLICIT_CRASH_RECORDED.load(Ordering::Acquire)
         {
-            return;
+            return None;
         }
         let fd = CRASH_FD.load(Ordering::Acquire);
         if fd < 0 {
-            return;
+            return None;
         }
         let raw_time = unsafe { libc::time(std::ptr::null_mut()) };
         let timestamp = if raw_time > 0 { raw_time as u64 } else { 0 };
@@ -537,10 +597,42 @@ mod unix_signals {
             timestamp,
         };
         let bytes = record.to_bytes();
+        let start_gen = CRASH_RECORD_GEN.fetch_add(1, Ordering::AcqRel);
         unsafe {
             libc::lseek(fd, 0, libc::SEEK_SET);
             libc::write(fd, bytes.as_ptr().cast(), bytes.len());
         }
+        let end_gen = CRASH_RECORD_GEN
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        (start_gen & 1 == 0 && end_gen == start_gen.wrapping_add(2)).then_some(end_gen)
+    }
+
+    /// Truncates `pending_crash.bin` back to zero bytes after a chained handler
+    /// recovers, only if `CRASH_RECORD_GEN` still matches `expected_gen` (even).
+    pub(super) fn truncate_signal_record(expected_gen: usize) {
+        if expected_gen & 1 != 0 || EXPLICIT_CRASH_RECORDED.load(Ordering::Acquire) {
+            return;
+        }
+        if CRASH_RECORD_GEN
+            .compare_exchange(
+                expected_gen,
+                expected_gen.wrapping_add(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return;
+        }
+        let fd = CRASH_FD.load(Ordering::Acquire);
+        if fd >= 0 {
+            unsafe {
+                libc::lseek(fd, 0, libc::SEEK_SET);
+                libc::ftruncate(fd, 0);
+            }
+        }
+        CRASH_RECORD_GEN.fetch_add(1, Ordering::AcqRel);
     }
 
     pub(super) extern "C" fn signal_handler(
@@ -628,10 +720,16 @@ mod unix_signals {
         None
     }
 
-    /// Chains to the previous action and records a crash only once the
-    /// process is going down, so a handler that recovers from the signal
-    /// (an app's own `SIGSEGV` recovery, or one that `longjmp`s out) leaves no
-    /// false crash behind for the next launch.
+    /// Writes `pending_crash.bin` before chaining to the previous action, then
+    /// truncates it back to zero bytes if the chained handler returns without
+    /// the process going down.
+    ///
+    /// Writing before chaining ensures crashes are still recorded when a
+    /// chained reporter terminates the process directly (`_exit` or re-raising
+    /// after restoring `SIG_DFL`). Truncation on recovery is guarded by
+    /// `CRASH_RECORD_GEN` so a recovering handler never erases a concurrent or
+    /// nested crash write. `errno` is saved on entry, restored before invoking
+    /// a chained handler, and restored again before returning.
     ///
     /// The process is going down when:
     /// - the previous action is the default one, which we run ourselves;
@@ -648,12 +746,7 @@ mod unix_signals {
     ///
     /// `sig` is blocked with `pthread_sigmask` around chained handler calls so
     /// a previous handler reached through an `SA_NODEFER` wrapper can re-raise
-    /// `sig` and return before we check `is_going_down` and write the record.
-    ///
-    /// A handler that returns from `SIGSEGV`/`SIGBUS` and leaves the
-    /// disposition alone either recovered or will fault again into this
-    /// handler, which decides again then. A handler that never returns
-    /// (`_exit`) leaves no record: a missed crash, never a false one.
+    /// `sig` and return before we check `is_going_down`.
     ///
     /// `SIGABRT` is recorded even when ignored or when a handler returns,
     /// since `abort()` terminates regardless; a `SIGABRT` sent with `kill`
@@ -664,6 +757,7 @@ mod unix_signals {
         ucontext: *mut libc::c_void,
         prev: *const libc::sigaction,
     ) {
+        let saved_errno = ErrnoGuard::save();
         match previous_action(prev) {
             PreviousAction::Ignore => {
                 if sig == libc::SIGABRT {
@@ -672,13 +766,14 @@ mod unix_signals {
             }
             PreviousAction::Default => {
                 write_signal_record(sig, ucontext);
+                saved_errno.restore();
                 run_default_action(sig, prev);
             }
             PreviousAction::SigInfo(f) => {
-                chain_to_previous(sig, ucontext, || f(sig, info, ucontext));
+                chain_to_previous(sig, ucontext, &saved_errno, || f(sig, info, ucontext));
             }
             PreviousAction::Plain(f) => {
-                chain_to_previous(sig, ucontext, || f(sig));
+                chain_to_previous(sig, ucontext, &saved_errno, || f(sig));
             }
         }
     }
@@ -686,6 +781,7 @@ mod unix_signals {
     unsafe fn chain_to_previous(
         sig: libc::c_int,
         ucontext: *mut libc::c_void,
+        saved_errno: &ErrnoGuard,
         invoke: impl FnOnce(),
     ) {
         let mut block: libc::sigset_t = std::mem::zeroed();
@@ -697,12 +793,19 @@ mod unix_signals {
 
         let before = current_handler(sig);
         let kernel_before = kernel_current_handler(sig);
+        let write_gen = write_signal_record(sig, ucontext);
+
+        saved_errno.restore();
         invoke();
-        if is_going_down(sig, before, kernel_before) {
-            write_signal_record(sig, ucontext);
+
+        if !is_going_down(sig, before, kernel_before) {
+            if let Some(generation) = write_gen {
+                truncate_signal_record(generation);
+            }
         }
 
         if unblock_after {
+            saved_errno.restore();
             libc::pthread_sigmask(libc::SIG_UNBLOCK, &block, std::ptr::null_mut());
         }
     }
@@ -1332,5 +1435,201 @@ mod tests {
             assert_eq!(seen_noop, None);
             assert_eq!(seen_ign, None);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn handle_signal_writes_before_chaining_and_truncates_on_recovery() {
+        static SEEN_SIGNAL: AtomicU32 = AtomicU32::new(0);
+        static SEEN_PATCH: AtomicU32 = AtomicU32::new(0);
+        static PATH_FOR_HANDLER: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+        extern "C" fn inspecting_recovering_handler(
+            _sig: libc::c_int,
+            _info: *mut libc::siginfo_t,
+            _ucontext: *mut libc::c_void,
+        ) {
+            let path = PATH_FOR_HANDLER.lock().unwrap().clone().unwrap();
+            if let Ok(bytes) = std::fs::read(&path) {
+                if let Some(rec) = CrashRecordV1::from_bytes(&bytes) {
+                    SEEN_SIGNAL.store(u32::from(rec.signal), Ordering::SeqCst);
+                    SEEN_PATCH.store(rec.patch_number, Ordering::SeqCst);
+                }
+            }
+        }
+
+        reset_for_test();
+        let tmp = TempDir::new().unwrap();
+        set_active_patch_number(11);
+        arm(tmp.path());
+
+        let path = pending_crash_path(tmp.path());
+        *PATH_FOR_HANDLER.lock().unwrap() = Some(path.clone());
+        SEEN_SIGNAL.store(0, Ordering::SeqCst);
+        SEEN_PATCH.store(0, Ordering::SeqCst);
+
+        let mut prev_sa: libc::sigaction = unsafe { std::mem::zeroed() };
+        prev_sa.sa_sigaction = inspecting_recovering_handler as *const () as usize;
+        prev_sa.sa_flags = libc::SA_SIGINFO;
+        unsafe {
+            unix_signals::handle_signal(
+                libc::SIGSEGV,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &prev_sa,
+            );
+        }
+
+        assert_eq!(
+            SEEN_SIGNAL.load(Ordering::SeqCst),
+            libc::SIGSEGV as u32,
+            "pending_crash.bin must be written before chaining"
+        );
+        assert_eq!(SEEN_PATCH.load(Ordering::SeqCst), 11);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            0,
+            "recovering handler must truncate pending_crash.bin to zero bytes"
+        );
+        assert!(take_pending_crash(tmp.path()).is_none());
+
+        // Subsequent signal write succeeds from offset 0 after truncation.
+        arm(tmp.path());
+        unix_signals::write_signal_record(libc::SIGBUS, std::ptr::null_mut());
+        let rec = take_pending_crash(tmp.path()).expect("subsequent crash should persist");
+        assert_eq!(rec.signal, libc::SIGBUS as u8);
+
+        *PATH_FOR_HANDLER.lock().unwrap() = None;
+        reset_for_test();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn recovery_truncation_skips_when_generation_advances_or_is_odd() {
+        extern "C" fn handler_with_concurrent_crash_write(
+            _sig: libc::c_int,
+            _info: *mut libc::siginfo_t,
+            _ucontext: *mut libc::c_void,
+        ) {
+            report_crash_from_c_api(99, 0, 1, &[CrashImageKind::Vmcode as u8], &[0x2000]);
+        }
+
+        reset_for_test();
+        let tmp = TempDir::new().unwrap();
+        set_active_patch_number(4);
+        arm(tmp.path());
+
+        let mut prev_sa: libc::sigaction = unsafe { std::mem::zeroed() };
+        prev_sa.sa_sigaction = handler_with_concurrent_crash_write as *const () as usize;
+        prev_sa.sa_flags = libc::SA_SIGINFO;
+        unsafe {
+            unix_signals::handle_signal(
+                libc::SIGSEGV,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &prev_sa,
+            );
+        }
+
+        let rec = take_pending_crash(tmp.path())
+            .expect("newer crash written during chained handler must survive recovery truncation");
+        assert_eq!(rec.exception_class_id, 99);
+        assert_eq!(rec.signal, 0);
+
+        // Stale or odd generations must never truncate a live record.
+        arm(tmp.path());
+        let generation = unix_signals::write_signal_record(libc::SIGSEGV, std::ptr::null_mut())
+            .expect("uncontested write returns even generation");
+        assert_eq!(generation & 1, 0);
+        unix_signals::truncate_signal_record(generation.wrapping_sub(2));
+        unix_signals::truncate_signal_record(generation.wrapping_add(1));
+        let rec = take_pending_crash(tmp.path())
+            .expect("stale or odd generation must not truncate pending_crash.bin");
+        assert_eq!(rec.signal, libc::SIGSEGV as u8);
+
+        reset_for_test();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn handle_signal_preserves_errno_across_handler_and_chained_calls() {
+        static SEEN_ERRNO: AtomicI32 = AtomicI32::new(0);
+
+        extern "C" fn clobbering_handler(
+            _sig: libc::c_int,
+            _info: *mut libc::siginfo_t,
+            _ucontext: *mut libc::c_void,
+        ) {
+            unsafe {
+                SEEN_ERRNO.store(unix_signals::get_errno(), Ordering::SeqCst);
+                unix_signals::set_errno(libc::EACCES);
+            }
+        }
+
+        reset_for_test();
+        let tmp = TempDir::new().unwrap();
+        arm(tmp.path());
+
+        let mut prev_sa: libc::sigaction = unsafe { std::mem::zeroed() };
+        prev_sa.sa_sigaction = clobbering_handler as *const () as usize;
+        prev_sa.sa_flags = libc::SA_SIGINFO;
+
+        // Recovering chained handler sees original errno and cannot clobber it.
+        SEEN_ERRNO.store(0, Ordering::SeqCst);
+        let after_recover = unsafe {
+            unix_signals::set_errno(libc::ENOSPC);
+            unix_signals::handle_signal(
+                libc::SIGSEGV,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &prev_sa,
+            );
+            unix_signals::get_errno()
+        };
+        assert_eq!(
+            SEEN_ERRNO.load(Ordering::SeqCst),
+            libc::ENOSPC,
+            "chained handler must observe original errno"
+        );
+        assert_eq!(
+            after_recover,
+            libc::ENOSPC,
+            "handle_signal must restore errno on return"
+        );
+
+        // Going-down chained handler (SIGABRT) also preserves errno.
+        SEEN_ERRNO.store(0, Ordering::SeqCst);
+        let after_abort = unsafe {
+            unix_signals::set_errno(libc::EPERM);
+            unix_signals::handle_signal(
+                libc::SIGABRT,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &prev_sa,
+            );
+            unix_signals::get_errno()
+        };
+        assert_eq!(SEEN_ERRNO.load(Ordering::SeqCst), libc::EPERM);
+        assert_eq!(after_abort, libc::EPERM);
+
+        // Ignored SIGABRT path also preserves errno.
+        let mut ign: libc::sigaction = unsafe { std::mem::zeroed() };
+        ign.sa_sigaction = libc::SIG_IGN;
+        let after_ign = unsafe {
+            unix_signals::set_errno(libc::EROFS);
+            unix_signals::handle_signal(
+                libc::SIGABRT,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &ign,
+            );
+            unix_signals::get_errno()
+        };
+        assert_eq!(after_ign, libc::EROFS);
+
+        reset_for_test();
     }
 }
