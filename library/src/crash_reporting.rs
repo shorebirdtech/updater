@@ -595,6 +595,39 @@ mod unix_signals {
         (libc::sigaction(sig, std::ptr::null(), &mut current) == 0).then_some(current.sa_sigaction)
     }
 
+    /// Reads the kernel's signal disposition for `sig` directly via raw
+    /// `SYS_rt_sigaction`, bypassing interposers such as Android's
+    /// `libsigchain`.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(super) unsafe fn kernel_current_handler(sig: libc::c_int) -> Option<usize> {
+        // Matches the Linux kernel's `struct kernel_sigaction` layout on
+        // x86, x86_64, arm, and aarch64: `sa_handler` at offset 0 and an
+        // 8-byte (64-signal) kernel sigset mask.
+        #[repr(C)]
+        struct KernelSigAction {
+            sa_handler: usize,
+            _sa_flags: libc::c_ulong,
+            _sa_restorer: usize,
+            _sa_mask: [u8; 8],
+        }
+        let mut current: KernelSigAction = std::mem::zeroed();
+        let ret = libc::syscall(
+            libc::SYS_rt_sigaction,
+            sig,
+            std::ptr::null::<KernelSigAction>(),
+            &raw mut current,
+            std::mem::size_of_val(&current._sa_mask),
+        );
+        (ret == 0).then_some(current.sa_handler)
+    }
+
+    /// Non-Linux/Android Unix platforms have no `libsigchain` interposer, so
+    /// `current_handler` already reads the kernel disposition directly.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    pub(super) unsafe fn kernel_current_handler(_sig: libc::c_int) -> Option<usize> {
+        None
+    }
+
     /// Chains to the previous action and records a crash only once the
     /// process is going down, so a handler that recovers from the signal
     /// (an app's own `SIGSEGV` recovery, or one that `longjmp`s out) leaves no
@@ -604,15 +637,18 @@ mod unix_signals {
     /// - the previous action is the default one, which we run ourselves;
     /// - the previous handler returns from `SIGABRT`: `abort()` then restores
     ///   the default action and raises again, which we never see;
-    /// - the previous handler returns having changed the signal's disposition:
-    ///   crash reporters restore the handler they replaced (usually the
+    /// - the previous handler returns having changed the signal's disposition,
+    ///   either through `libc::sigaction` or directly in the kernel via
+    ///   `SYS_rt_sigaction` past `libsigchain` (as Android's debuggerd handler
+    ///   does): crash reporters restore the handler they replaced (usually the
     ///   default) and return or re-raise, so the signal is delivered again
     ///   past us;
     /// - the previous handler returns with the signal pending: it re-raised or
-    ///   re-queued it. Android's debuggerd handler (our previous handler under
-    ///   `libsigchain` when no other reporter is installed) does this after
-    ///   resetting the kernel disposition directly, a change `libsigchain`'s
-    ///   `sigaction` can't show us.
+    ///   re-queued it.
+    ///
+    /// `sig` is blocked with `pthread_sigmask` around chained handler calls so
+    /// a previous handler reached through an `SA_NODEFER` wrapper can re-raise
+    /// `sig` and return before we check `is_going_down` and write the record.
     ///
     /// A handler that returns from `SIGSEGV`/`SIGBUS` and leaves the
     /// disposition alone either recovered or will fault again into this
@@ -639,26 +675,49 @@ mod unix_signals {
                 run_default_action(sig, prev);
             }
             PreviousAction::SigInfo(f) => {
-                let before = current_handler(sig);
-                f(sig, info, ucontext);
-                if is_going_down(sig, before) {
-                    write_signal_record(sig, ucontext);
-                }
+                chain_to_previous(sig, ucontext, || f(sig, info, ucontext));
             }
             PreviousAction::Plain(f) => {
-                let before = current_handler(sig);
-                f(sig);
-                if is_going_down(sig, before) {
-                    write_signal_record(sig, ucontext);
-                }
+                chain_to_previous(sig, ucontext, || f(sig));
             }
+        }
+    }
+
+    unsafe fn chain_to_previous(
+        sig: libc::c_int,
+        ucontext: *mut libc::c_void,
+        invoke: impl FnOnce(),
+    ) {
+        let mut block: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut block);
+        libc::sigaddset(&mut block, sig);
+        let mut old_mask: libc::sigset_t = std::mem::zeroed();
+        let unblock_after = libc::pthread_sigmask(libc::SIG_BLOCK, &block, &mut old_mask) == 0
+            && libc::sigismember(&old_mask, sig) == 0;
+
+        let before = current_handler(sig);
+        let kernel_before = kernel_current_handler(sig);
+        invoke();
+        if is_going_down(sig, before, kernel_before) {
+            write_signal_record(sig, ucontext);
+        }
+
+        if unblock_after {
+            libc::pthread_sigmask(libc::SIG_UNBLOCK, &block, std::ptr::null_mut());
         }
     }
 
     /// Whether, after a previous handler returned, the process is going down;
     /// see [`handle_signal`].
-    unsafe fn is_going_down(sig: libc::c_int, handler_before: Option<usize>) -> bool {
-        if sig == libc::SIGABRT || current_handler(sig) != handler_before {
+    unsafe fn is_going_down(
+        sig: libc::c_int,
+        handler_before: Option<usize>,
+        kernel_handler_before: Option<usize>,
+    ) -> bool {
+        if sig == libc::SIGABRT
+            || current_handler(sig) != handler_before
+            || kernel_current_handler(sig) != kernel_handler_before
+        {
             return true;
         }
         let mut pending: libc::sigset_t = std::mem::zeroed();
@@ -1148,5 +1207,130 @@ mod tests {
         assert_eq!(record.signal, libc::SIGABRT as u8);
 
         reset_for_test();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn handle_signal_blocks_signal_around_previous_handler_when_unblocked() {
+        use std::sync::atomic::AtomicUsize;
+
+        static DELIVERED: AtomicUsize = AtomicUsize::new(0);
+        static DELIVERED_DURING_PREV: AtomicUsize = AtomicUsize::new(usize::MAX);
+        static WAS_BLOCKED_IN_PREV: AtomicBool = AtomicBool::new(false);
+
+        extern "C" fn counting_handler(_sig: libc::c_int) {
+            DELIVERED.fetch_add(1, Ordering::SeqCst);
+        }
+        extern "C" fn resending_prev_handler(
+            sig: libc::c_int,
+            _info: *mut libc::siginfo_t,
+            _ucontext: *mut libc::c_void,
+        ) {
+            unsafe {
+                let mut mask: libc::sigset_t = std::mem::zeroed();
+                if libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut mask) == 0 {
+                    WAS_BLOCKED_IN_PREV.store(libc::sigismember(&mask, sig) == 1, Ordering::SeqCst);
+                }
+                libc::raise(sig);
+                DELIVERED_DURING_PREV.store(DELIVERED.load(Ordering::SeqCst), Ordering::SeqCst);
+            }
+        }
+
+        reset_for_test();
+        let tmp = TempDir::new().unwrap();
+        arm(tmp.path());
+
+        DELIVERED.store(0, Ordering::SeqCst);
+        DELIVERED_DURING_PREV.store(usize::MAX, Ordering::SeqCst);
+        WAS_BLOCKED_IN_PREV.store(false, Ordering::SeqCst);
+
+        let mut original: libc::sigaction = unsafe { std::mem::zeroed() };
+        let mut old_mask: libc::sigset_t = unsafe { std::mem::zeroed() };
+        let mut sigusr2_set: libc::sigset_t = unsafe { std::mem::zeroed() };
+        let mut counting: libc::sigaction = unsafe { std::mem::zeroed() };
+        counting.sa_sigaction = counting_handler as *const () as usize;
+        let mut resending: libc::sigaction = unsafe { std::mem::zeroed() };
+        resending.sa_sigaction = resending_prev_handler as *const () as usize;
+        resending.sa_flags = libc::SA_SIGINFO;
+
+        let blocked_after = unsafe {
+            libc::sigemptyset(&mut sigusr2_set);
+            libc::sigaddset(&mut sigusr2_set, libc::SIGUSR2);
+            libc::sigaction(libc::SIGUSR2, &counting, &mut original);
+            // Simulate entry from an SA_NODEFER wrapper where sig is unblocked.
+            libc::pthread_sigmask(libc::SIG_UNBLOCK, &sigusr2_set, &mut old_mask);
+
+            unix_signals::handle_signal(
+                libc::SIGUSR2,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &resending,
+            );
+
+            let mut after_mask: libc::sigset_t = std::mem::zeroed();
+            libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut after_mask);
+            let blocked_after = libc::sigismember(&after_mask, libc::SIGUSR2) == 1;
+
+            libc::pthread_sigmask(libc::SIG_SETMASK, &old_mask, std::ptr::null_mut());
+            libc::sigaction(libc::SIGUSR2, &original, std::ptr::null_mut());
+            blocked_after
+        };
+
+        assert!(
+            WAS_BLOCKED_IN_PREV.load(Ordering::SeqCst),
+            "sig must be blocked while previous handler runs"
+        );
+        assert_eq!(
+            DELIVERED_DURING_PREV.load(Ordering::SeqCst),
+            0,
+            "re-raised signal must stay pending until handle_signal unblocks it"
+        );
+        assert!(
+            !blocked_after,
+            "handle_signal must restore unblocked state on return"
+        );
+        assert_eq!(
+            DELIVERED.load(Ordering::SeqCst),
+            1,
+            "pending re-raised signal must deliver once handle_signal unblocks it"
+        );
+        let record = take_pending_crash(tmp.path()).expect("re-raised signal should record");
+        assert_eq!(record.signal, libc::SIGUSR2 as u8);
+
+        reset_for_test();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn kernel_current_handler_matches_platform_disposition() {
+        extern "C" fn noop_handler(_sig: libc::c_int) {}
+
+        let mut original: libc::sigaction = unsafe { std::mem::zeroed() };
+        let mut noop: libc::sigaction = unsafe { std::mem::zeroed() };
+        noop.sa_sigaction = noop_handler as *const () as usize;
+        let mut ign: libc::sigaction = unsafe { std::mem::zeroed() };
+        ign.sa_sigaction = libc::SIG_IGN;
+
+        let (seen_noop, seen_ign) = unsafe {
+            libc::sigaction(libc::SIGUSR2, &noop, &mut original);
+            let seen_noop = unix_signals::kernel_current_handler(libc::SIGUSR2);
+            libc::sigaction(libc::SIGUSR2, &ign, std::ptr::null_mut());
+            let seen_ign = unix_signals::kernel_current_handler(libc::SIGUSR2);
+            libc::sigaction(libc::SIGUSR2, &original, std::ptr::null_mut());
+            (seen_noop, seen_ign)
+        };
+
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            assert_eq!(seen_noop, Some(noop_handler as *const () as usize));
+            assert_eq!(seen_ign, Some(libc::SIG_IGN));
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            assert_eq!(seen_noop, None);
+            assert_eq!(seen_ign, None);
+        }
     }
 }

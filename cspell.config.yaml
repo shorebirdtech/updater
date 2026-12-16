@@ -83,6 +83,7 @@ words:
   - mockall
   - mocktail
   - msvc
+  - NODEFER
   - nscloud
   - ONSTACK
   - oslog
@@ -129,6 +130,7 @@ words:
   - symbolicate
   - symbolicates
   - symbolication
+  - syscall
   - tombstoned
   - tombstoning
   - ucontext
