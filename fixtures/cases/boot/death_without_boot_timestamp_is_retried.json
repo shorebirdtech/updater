@@ -1,5 +1,5 @@
 {
-  "description": "A breadcrumb with no boot_started_at (older writers) still rolls back; the event message omits boot_started_at.",
+  "description": "A breadcrumb with no boot_started_at comes from an updater that wrote no crash records, so the death is one with no crash seen: the patch is kept for another try, and the diagnostic's message omits boot_started_at.",
   "files": {
     "storage/state.json": {
       "json": {
@@ -42,12 +42,13 @@
                 "arch": "<arch>",
                 "client_id": "00000000-0000-4000-8000-000000000001",
                 "event_id": "<uuid>",
-                "type": "__patch_install_failure__",
+                "type": "__updater_diagnostic__",
                 "patch_number": 1,
                 "platform": "<platform>",
                 "release_version": "1.0.0+1",
                 "timestamp": "<number>",
-                "message": "<contains:,file_ok=true,file_size=5)>"
+                "message": "<contains:,file_ok=true,file_size=5,deaths=1)>",
+                "kind": "boot_death_retried"
               }
             ]
           }

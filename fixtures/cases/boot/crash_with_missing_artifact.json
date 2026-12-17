@@ -1,5 +1,5 @@
 {
-  "description": "A crashed boot whose artifact is already gone still rolls back; the event records file_missing.",
+  "description": "A crashed boot (crash record present) whose artifact is already gone still rolls back; the event records file_missing.",
   "files": {
     "storage/state.json": {
       "json": {
@@ -22,6 +22,9 @@
         "signature": null,
         "size": 5
       }
+    },
+    "storage/boot_crash.txt": {
+      "text": "v1 patch=1 boot_started_at=1700000000 signal=11\n"
     }
   },
   "steps": [
@@ -48,7 +51,7 @@
                 "platform": "<platform>",
                 "release_version": "1.0.0+1",
                 "timestamp": "<number>",
-                "message": "<contains:,file_ok=false,file_missing)>"
+                "message": "<contains:,file_ok=false,file_missing,death=crash,signal=11)>"
               }
             ]
           }
@@ -61,6 +64,9 @@
             "signature": null,
             "size": 5
           }
+        },
+        "storage/boot_crash.txt": {
+          "absent": true
         }
       }
     }
