@@ -112,6 +112,35 @@ fn download_to_path_with(
     dest: &Path,
     resume_from: u64,
 ) -> anyhow::Result<DownloadResult> {
+    match download_once(send, url, dest, resume_from) {
+        // 416: the server has no bytes at or after `resume_from`. The file
+        // on disk is already whole (the transfer ended, or the app was
+        // killed, before the download was recorded as complete) or isn't
+        // this object at all. Resuming again would get 416 forever, so
+        // fetch it whole; the caller's hash check judges the result.
+        Err(e)
+            if resume_from > 0
+                && matches!(
+                    e.downcast_ref::<NetworkError>(),
+                    Some(NetworkError::Server { status: 416, .. })
+                ) =>
+        {
+            shorebird_info!(
+                "Server can't resume from byte {}; downloading whole file",
+                resume_from
+            );
+            download_once(send, url, dest, 0)
+        }
+        result => result,
+    }
+}
+
+fn download_once(
+    send: SendFn,
+    url: &str,
+    dest: &Path,
+    resume_from: u64,
+) -> anyhow::Result<DownloadResult> {
     let range = format!("bytes={resume_from}-");
     let headers: &[(&str, &str)] = if resume_from > 0 {
         &[("Range", &range)]
@@ -1454,6 +1483,37 @@ mod tests {
                 "{name}"
             );
             assert_eq!(std::fs::read(&dest).unwrap(), b"hello ", "{name}");
+        }
+    }
+
+    #[test]
+    fn download_starts_over_when_resume_is_unsatisfiable() {
+        for (name, send) in TRANSPORTS {
+            let mut server = mockito::Server::new();
+            let ranged = server
+                .mock("GET", "/patch")
+                .match_header("range", "bytes=11-")
+                .with_status(416)
+                .with_header("content-range", "bytes */11")
+                .create();
+            let whole = server
+                .mock("GET", "/patch")
+                .match_header("range", mockito::Matcher::Missing)
+                .with_status(200)
+                .with_body("hello world")
+                .create();
+            let dir = tempfile::tempdir().unwrap();
+            let dest = dir.path().join("patch");
+            // A whole file left in `Downloading` state.
+            std::fs::write(&dest, "hello world").unwrap();
+            let result =
+                super::download_to_path_with(send, &format!("{}/patch", server.url()), &dest, 11)
+                    .unwrap();
+            ranged.assert();
+            whole.assert();
+            assert_eq!(result.total_bytes, 11, "{name}");
+            assert_eq!(result.content_length, Some(11), "{name}");
+            assert_eq!(std::fs::read(&dest).unwrap(), b"hello world", "{name}");
         }
     }
 

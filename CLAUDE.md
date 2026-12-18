@@ -29,7 +29,7 @@ The Dart package and the Rust library in the engine ship independently, in eithe
 
 - Patches are zstd/bipatch, never zip. The only zip reading is `library/src/android.rs`: it parses the OS-installed, signed APK and maps `libapp.so` (or inflates it in memory if compressed), never writing entries to disk. Zip path-traversal advisories don't reach it; parsing or inflating ones could, on that trusted input.
 - The updater sends `Accept-Encoding: identity` and builds its HTTP client without gzip, so resume offsets are always raw bytes. `cdn.shorebird.cloud` serves patch files as stored, too.
-- A `Range` request gets `206` with `Content-Range` and appends; any `200` makes the updater start the file fresh. An interrupted download resumes on the next download attempt.
+- A `Range` request gets `206` with `Content-Range` and appends; any `200` makes the updater start the file fresh, and a `416` makes it download the whole file again in the same attempt (a whole file left in `Downloading` state would otherwise ask past its end forever). An interrupted download resumes on the next download attempt.
 - `HEAD` on the CDN returns `405`; probe it by hand with `curl -sS -D - -o /dev/null <url>`.
 
 ## HTTP
