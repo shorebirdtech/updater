@@ -1,5 +1,5 @@
 {
-  "description": "A file on disk longer than the recorded size can't be this download: never ask for a range past the known end; start fresh.",
+  "description": "A whole file in Downloading with no recorded size (written by an older updater): the resume gets a 416 whose bytes */N matches the file. A 416 always means the state is out of step with the server, so the file is discarded and downloaded again in the same attempt.",
   "base": {
     "file": "bipatch/text_edit/base.bin"
   },
@@ -16,12 +16,11 @@
         "kind": "Downloading",
         "url": "{{server}}/patches/1.bin",
         "hash": "3dcb171d162d03aa5a957400955a5720d767dda94deaae87b90dafed594e7285",
-        "signature": null,
-        "expected_size": 63
+        "signature": null
       }
     },
     "cache/downloads/1": {
-      "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+      "file": "bipatch/text_edit/patch.bin"
     }
   },
   "steps": [
@@ -62,7 +61,23 @@
             "method": "GET",
             "path": "/patches/1.bin",
             "headers": {
-              "range": null
+              "range": "bytes=63-"
+            }
+          },
+          "response": {
+            "status": 416,
+            "headers": {
+              "Content-Range": "bytes */63"
+            }
+          }
+        },
+        {
+          "request": {
+            "method": "GET",
+            "path": "/patches/1.bin",
+            "headers": {
+              "range": null,
+              "if-range": null
             }
           },
           "response": {

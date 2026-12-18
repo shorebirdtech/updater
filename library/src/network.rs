@@ -35,11 +35,12 @@ pub type DownloadToPathFn = fn(
 ) -> anyhow::Result<DownloadResult>;
 
 /// Where a download picks up: the bytes already in the file, and the
-/// object's `ETag` when it was recorded, sent as `If-Range`.
+/// validator recorded for the object (a strong `ETag` or `Last-Modified`),
+/// sent as `If-Range`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Resume {
     pub offset: u64,
-    pub etag: Option<String>,
+    pub validator: Option<String>,
 }
 
 /// What the server said about the object, passed to the download's
@@ -48,8 +49,9 @@ pub struct Resume {
 pub struct DownloadResponse {
     /// The object's full size, when the response says it.
     pub expected_size: Option<u64>,
-    /// The object's `ETag`, when known.
-    pub etag: Option<String>,
+    /// What to send as `If-Range` on a resume: the object's strong `ETag`,
+    /// else its `Last-Modified`, when the response has one.
+    pub validator: Option<String>,
 }
 pub type ReportEventFn = fn(&str, CreatePatchEventRequest) -> anyhow::Result<()>;
 pub type ReportCrashFn = fn(&str, CreateCrashReportRequest) -> anyhow::Result<()>;
@@ -130,9 +132,10 @@ pub fn download_to_path_default(
     download_to_path_with(PLATFORM_SEND, url, dest, resume, on_response)
 }
 
-/// The server can't continue the file on disk from its end: a 416 whose
-/// `Content-Range` doesn't say the file is already whole, or a 206 for a
-/// different range than asked. The partial bytes are useless.
+/// The server can't continue the file on disk from its end: a 416, or a 206
+/// for a different range than asked. A 416 always means this updater's state
+/// is out of step with the server, whatever its `Content-Range` says, so the
+/// bytes on disk are useless.
 #[derive(Debug)]
 struct RangeUnusable(String);
 
@@ -178,23 +181,19 @@ fn download_once(
     let mut headers: Vec<(&str, &str)> = Vec::new();
     if offset > 0 {
         headers.push(("Range", &range));
-        if let Some(etag) = resume.and_then(|r| r.etag.as_deref()) {
-            headers.push(("If-Range", etag));
+        if let Some(validator) = resume.and_then(|r| r.validator.as_deref()) {
+            headers.push(("If-Range", validator));
         }
     }
     let mut download = DownloadHandler {
         dest,
         offset,
-        resume_etag: resume.and_then(|r| r.etag.clone()),
+        resume_validator: resume.and_then(|r| r.validator.clone()),
         on_response,
         file: None,
         expected_size: None,
     };
-    // A 416 is an error status, which `send_checked` turns into an error
-    // before the handler sees it; its `Content-Range: bytes */N` says
-    // whether the bytes on disk are already the whole object.
-    let mut unsatisfiable_size: Option<Option<u64>> = None;
-    let result = send_checked_observing(
+    let result = send_checked(
         send,
         &Request {
             method: "GET",
@@ -203,36 +202,18 @@ fn download_once(
             body: &[],
             timeout: None,
         },
-        &mut |status, headers| {
-            if status == 416 {
-                unsatisfiable_size = Some(parse_unsatisfied_range_size(headers));
-            }
-        },
         &mut download,
     );
-    if offset > 0 {
-        match unsatisfiable_size {
-            // Everything from `offset` on is past the end, and the end is
-            // `offset`: the file on disk is the whole object.
-            Some(Some(size)) if size == offset => {
-                shorebird_info!("Server reports all {} bytes already downloaded", size);
-                (download.on_response)(&DownloadResponse {
-                    expected_size: Some(size),
-                    etag: download.resume_etag.clone(),
-                })?;
-                return Ok(DownloadResult {
-                    total_bytes: size,
-                    content_length: Some(size),
-                });
-            }
-            Some(size) => {
-                return Err(anyhow::Error::new(RangeUnusable(format!(
-                    "Server can't resume from byte {offset} (object size {})",
-                    size.map_or("unknown".to_string(), |s| s.to_string())
-                ))));
-            }
-            None => {}
-        }
+    let unsatisfiable = result.as_ref().err().is_some_and(|e| {
+        matches!(
+            e.downcast_ref::<NetworkError>(),
+            Some(NetworkError::Server { status: 416, .. })
+        )
+    });
+    if offset > 0 && unsatisfiable {
+        return Err(anyhow::Error::new(RangeUnusable(format!(
+            "Server can't resume from byte {offset} (416)"
+        ))));
     }
     if let Err(e) = result {
         // The transport failed after the last byte arrived (a connection
@@ -254,6 +235,12 @@ fn download_once(
         bail!("HTTP client completed without delivering a response");
     }
 
+    // On disk before the caller records `Downloaded`, so a power loss can't
+    // leave that record over bytes that were never written.
+    if let Some(file) = &download.file {
+        file.sync_all()
+            .with_file_context(FileOperation::WriteFile, dest)?;
+    }
     let total_bytes = std::fs::metadata(dest)
         .with_file_context(FileOperation::ReadFile, dest)?
         .len();
@@ -330,17 +317,6 @@ fn send_checked(
     request: &Request,
     handler: &mut dyn ResponseHandler,
 ) -> anyhow::Result<()> {
-    send_checked_observing(send, request, &mut |_, _| {}, handler)
-}
-
-/// [`send_checked`], also passing every response's status and headers,
-/// error statuses included, to `observe` before the check.
-fn send_checked_observing(
-    send: SendFn,
-    request: &Request,
-    observe: &mut dyn FnMut(u16, &[Header]),
-    handler: &mut dyn ResponseHandler,
-) -> anyhow::Result<()> {
     // Ask for the bytes as stored. Platform clients otherwise ask for gzip
     // and decode it, and a decoded download fails its Content-Length check.
     let mut headers = vec![("Accept-Encoding", "identity")];
@@ -353,13 +329,7 @@ fn send_checked_observing(
         inner: handler,
         error: None,
     };
-    let result = send(
-        &request,
-        &mut Observe {
-            observe,
-            inner: &mut check,
-        },
-    );
+    let result = send(&request, &mut check);
     match check.error {
         // The server answered with an error status; that's the failure,
         // whether or not its body arrived whole.
@@ -369,22 +339,6 @@ fn send_checked_observing(
         }
         .into()),
         None => result,
-    }
-}
-
-struct Observe<'a> {
-    observe: &'a mut dyn FnMut(u16, &[Header]),
-    inner: &'a mut dyn ResponseHandler,
-}
-
-impl ResponseHandler for Observe<'_> {
-    fn on_response(&mut self, status: u16, headers: &[Header]) -> anyhow::Result<()> {
-        (self.observe)(status, headers);
-        self.inner.on_response(status, headers)
-    }
-
-    fn on_body(&mut self, data: &[u8]) -> anyhow::Result<()> {
-        self.inner.on_body(data)
     }
 }
 
@@ -464,7 +418,7 @@ impl ResponseHandler for BufferHandler {
 struct DownloadHandler<'a> {
     dest: &'a Path,
     offset: u64,
-    resume_etag: Option<String>,
+    resume_validator: Option<String>,
     on_response: &'a mut dyn FnMut(&DownloadResponse) -> anyhow::Result<()>,
     file: Option<File>,
     expected_size: Option<u64>,
@@ -473,17 +427,20 @@ struct DownloadHandler<'a> {
 impl ResponseHandler for DownloadHandler<'_> {
     fn on_response(&mut self, status: u16, headers: &[Header]) -> anyhow::Result<()> {
         let dest = self.dest;
-        let etag = find_header(headers, "etag").map(String::from);
+        let validator = if_range_validator(headers);
         let append = if status == 206 {
-            let Some((start, size)) = parse_content_range(headers) else {
+            let Some((start, end, size)) = parse_content_range(headers) else {
                 return Err(anyhow::Error::new(RangeUnusable(
                     "Partial response without a usable Content-Range".to_string(),
                 )));
             };
-            if start != self.offset {
+            // `Range: bytes=<offset>-` asks for everything from the offset
+            // to the end of the object.
+            if start != self.offset || size.is_some_and(|size| end + 1 != size) {
                 return Err(anyhow::Error::new(RangeUnusable(format!(
-                    "Asked for bytes from {}, got bytes from {start}",
-                    self.offset
+                    "Asked for bytes {}- of the object, got {start}-{end}/{}",
+                    self.offset,
+                    size.map_or("*".to_string(), |s| s.to_string())
                 ))));
             }
             self.expected_size = size;
@@ -495,18 +452,8 @@ impl ResponseHandler for DownloadHandler<'_> {
                 find_header(headers, "content-length").and_then(|v| v.parse::<u64>().ok());
             false
         };
-        // Record what the server said before writing a byte, so a file that
-        // reaches `expected_size` is known complete whatever happens next.
-        (self.on_response)(&DownloadResponse {
-            expected_size: self.expected_size,
-            etag: etag.or_else(|| {
-                if append {
-                    self.resume_etag.clone()
-                } else {
-                    None
-                }
-            }),
-        })?;
+        // Truncate an old file before recording the new size, so the record
+        // never describes bytes from another response.
         self.file = Some(if append {
             let mut f = OpenOptions::new()
                 .write(true)
@@ -519,6 +466,18 @@ impl ResponseHandler for DownloadHandler<'_> {
             File::create(dest).with_file_context(FileOperation::CreateFile, dest)?
         });
         crate::crash_point::crash_point("download file opened");
+        // Record what the server said before writing a byte, so a file that
+        // reaches `expected_size` is known complete whatever happens next.
+        (self.on_response)(&DownloadResponse {
+            expected_size: self.expected_size,
+            validator: validator.or_else(|| {
+                if append {
+                    self.resume_validator.clone()
+                } else {
+                    None
+                }
+            }),
+        })?;
         Ok(())
     }
 
@@ -627,29 +586,30 @@ fn from_patch_check_body_error(error: serde_json::Error) -> anyhow::Error {
     }
 }
 
-/// Parses a 206's `Content-Range: bytes <start>-<end>/<size>` into its start
-/// and, unless it is `*`, the object's size.
-fn parse_content_range(headers: &[Header]) -> Option<(u64, Option<u64>)> {
+/// Parses a 206's `Content-Range: bytes <start>-<end>/<size>` into its
+/// first and last byte and, unless it is `*`, the object's size.
+fn parse_content_range(headers: &[Header]) -> Option<(u64, u64, Option<u64>)> {
     let value = find_header(headers, "content-range")?.trim();
     let rest = value.strip_prefix("bytes ")?.trim();
     let (range, size) = rest.split_once('/')?;
-    let (start, _end) = range.split_once('-')?;
+    let (start, end) = range.split_once('-')?;
     let start = start.trim().parse::<u64>().ok()?;
+    let end = end.trim().parse::<u64>().ok()?;
     let size = match size.trim() {
         "*" => None,
         size => Some(size.parse::<u64>().ok()?),
     };
-    Some((start, size))
+    (start <= end).then_some((start, end, size))
 }
 
-/// Parses a 416's `Content-Range: bytes */<size>` into the object's size.
-fn parse_unsatisfied_range_size(headers: &[Header]) -> Option<u64> {
-    find_header(headers, "content-range")?
-        .trim()
-        .strip_prefix("bytes */")?
-        .trim()
-        .parse::<u64>()
-        .ok()
+/// The validator to send in `If-Range` when resuming this response: its
+/// ETag if strong, else its `Last-Modified`. If-Range never takes a weak
+/// ETag (RFC 9110 §13.1.5).
+fn if_range_validator(headers: &[Header]) -> Option<String> {
+    match find_header(headers, "etag").map(str::trim) {
+        Some(etag) if !etag.starts_with("W/") => Some(etag.to_string()),
+        _ => find_header(headers, "last-modified").map(|v| v.trim().to_string()),
+    }
 }
 
 #[cfg(test)]
@@ -1303,7 +1263,7 @@ mod tests {
         let headers = headers(&[("Content-Range", "bytes 100-199/1000")]);
         assert_eq!(
             super::parse_content_range(&headers),
-            Some((100, Some(1000)))
+            Some((100, 199, Some(1000)))
         );
     }
 
@@ -1315,7 +1275,7 @@ mod tests {
     #[test]
     fn parse_content_range_unknown_size() {
         let headers = headers(&[("content-range", "bytes 100-199/*")]);
-        assert_eq!(super::parse_content_range(&headers), Some((100, None)));
+        assert_eq!(super::parse_content_range(&headers), Some((100, 199, None)));
     }
 
     #[test]
@@ -1325,6 +1285,7 @@ mod tests {
             "bytes */1000",
             "bytes x-199/1000",
             "bytes 100-199/x",
+            "bytes 199-100/1000",
         ] {
             let headers = headers(&[("Content-Range", value)]);
             assert_eq!(super::parse_content_range(&headers), None, "{value}");
@@ -1332,15 +1293,16 @@ mod tests {
     }
 
     #[test]
-    fn parse_unsatisfied_range_size_valid() {
-        let headers = headers(&[("Content-Range", "bytes */1000")]);
-        assert_eq!(super::parse_unsatisfied_range_size(&headers), Some(1000));
+    fn if_range_validator_never_weak() {
+        let v = |h: &[(&str, &str)]| super::if_range_validator(&headers(h));
+        assert_eq!(v(&[("ETag", "\"a\"")]), Some("\"a\"".to_string()));
+        let date = "Wed, 21 Oct 2026 07:28:00 GMT";
         assert_eq!(
-            super::parse_unsatisfied_range_size(&super::tests::headers(&[])),
-            None
+            v(&[("ETag", "W/\"a\""), ("Last-Modified", date)]),
+            Some(date.to_string())
         );
-        let other = super::tests::headers(&[("Content-Range", "bytes 0-9/1000")]);
-        assert_eq!(super::parse_unsatisfied_range_size(&other), None);
+        assert_eq!(v(&[("ETag", "W/\"a\"")]), None);
+        assert_eq!(v(&[]), None);
     }
 
     /// Answers 200 with an 11-byte body and `Content-Length: 11`, delivers
@@ -1385,7 +1347,7 @@ mod tests {
             seen,
             vec![super::DownloadResponse {
                 expected_size: Some(11),
-                etag: Some("\"v1\"".to_string()),
+                validator: Some("\"v1\"".to_string()),
             }]
         );
     }
@@ -1410,8 +1372,10 @@ mod tests {
         assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
     }
 
+    // Rule 4: a 416 means the state is out of step with the server, even
+    // one whose `bytes */N` matches the file: download from byte 0.
     #[test]
-    fn resume_sends_range_and_if_range_and_416_with_matching_size_is_complete() {
+    fn resume_sends_range_and_if_range_and_any_416_downloads_again() {
         for (name, send) in TRANSPORTS {
             let mut server = mockito::Server::new();
             let ranged = server
@@ -1421,12 +1385,18 @@ mod tests {
                 .with_status(416)
                 .with_header("content-range", "bytes */11")
                 .create();
+            let whole = server
+                .mock("GET", "/patch")
+                .match_header("range", mockito::Matcher::Missing)
+                .with_status(200)
+                .with_body("HELLO WORLD")
+                .create();
             let dir = tempfile::tempdir().unwrap();
             let dest = dir.path().join("patch");
             std::fs::write(&dest, "hello world").unwrap();
             let resume = super::Resume {
                 offset: 11,
-                etag: Some("\"v1\"".to_string()),
+                validator: Some("\"v1\"".to_string()),
             };
             let result = super::download_to_path_with(
                 send,
@@ -1437,13 +1407,17 @@ mod tests {
             )
             .unwrap();
             ranged.assert();
+            whole.assert();
             assert_eq!(result.total_bytes, 11, "{name}");
-            assert_eq!(std::fs::read(&dest).unwrap(), b"hello world", "{name}");
+            assert_eq!(std::fs::read(&dest).unwrap(), b"HELLO WORLD", "{name}");
         }
     }
 
     fn resume_at(offset: u64) -> Option<super::Resume> {
-        (offset > 0).then_some(super::Resume { offset, etag: None })
+        (offset > 0).then_some(super::Resume {
+            offset,
+            validator: None,
+        })
     }
 
     fn patch_check_request() -> super::PatchCheckRequest {

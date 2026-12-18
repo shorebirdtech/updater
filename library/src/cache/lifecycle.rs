@@ -88,10 +88,11 @@ pub enum PatchState {
         /// in state written by updaters before this field existed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_size: Option<u64>,
-        /// The object's `ETag`, sent back as `If-Range` when resuming so a
-        /// changed object comes back whole instead of as a mismatched range.
+        /// Sent back as `If-Range` when resuming, so a changed object comes
+        /// back whole instead of as a mismatched range: the response's strong
+        /// `ETag`, else its `Last-Modified`. Never a weak `ETag`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        etag: Option<String>,
+        validator: Option<String>,
     },
     /// Compressed bytes are fully on disk and the size matches what we
     /// recorded after the download completed. Bytes are untrusted until
@@ -452,8 +453,11 @@ pub enum DownloadAction {
     /// Partial bytes from a matching prior attempt are on disk. The
     /// caller resumes from `offset` (the existing partial file size)
     /// and issues a GET with `Range: bytes={offset}-`, plus `If-Range`
-    /// when the object's `etag` is known.
-    Resume { offset: u64, etag: Option<String> },
+    /// when the object's `validator` is known.
+    Resume {
+        offset: u64,
+        validator: Option<String>,
+    },
     /// Bytes for this exact url+hash are fully on disk. Skip the network
     /// request entirely and proceed to install.
     Complete,
@@ -507,7 +511,7 @@ impl PatchLifecycle {
                 hash: prior_hash,
                 signature: prior_sig,
                 expected_size,
-                etag,
+                validator,
             }) if same_offer(&prior_url, &prior_hash, prior_sig.as_deref()) => {
                 let on_disk = match std::fs::metadata(&download_path) {
                     Ok(meta) => meta.len(),
@@ -520,13 +524,10 @@ impl PatchLifecycle {
                     // error after the last byte). Install's hash check
                     // judges the bytes.
                     Some(size) if on_disk == size => DownloadAction::Complete,
-                    // More bytes than the object has: not this download.
-                    // Never ask for a range past the known end.
-                    Some(size) if on_disk > size => DownloadAction::Fresh,
                     _ if on_disk == 0 => DownloadAction::Fresh,
                     _ => DownloadAction::Resume {
                         offset: on_disk,
-                        etag,
+                        validator,
                     },
                 }
             }
@@ -607,13 +608,13 @@ impl PatchLifecycle {
                 hash: hash.to_string(),
                 signature: signature.map(String::from),
                 expected_size: None,
-                etag: None,
+                validator: None,
             },
         )
     }
 
     /// Records what the server said about patch `n`'s object once its
-    /// response headers arrive: its full size and its `ETag`. Persisted
+    /// response headers arrive: its full size and its `If-Range` validator. Persisted
     /// before any body byte is written, so a file that reaches
     /// `expected_size` is known complete even if the process dies before
     /// [`Self::record_download_complete`].
@@ -621,7 +622,7 @@ impl PatchLifecycle {
         &self,
         n: usize,
         expected_size: Option<u64>,
-        etag: Option<&str>,
+        validator: Option<&str>,
     ) -> Result<()> {
         let Some(PatchState::Downloading {
             url,
@@ -639,7 +640,7 @@ impl PatchLifecycle {
                 hash,
                 signature,
                 expected_size,
-                etag: etag.map(String::from),
+                validator: validator.map(String::from),
             },
         )
     }
@@ -1310,7 +1311,7 @@ mod tests {
                     hash: "h".into(),
                     signature: Some("s".into()),
                     expected_size: None,
-                    etag: None,
+                    validator: None,
                 },
             )
             .unwrap();
@@ -1539,7 +1540,7 @@ mod tests {
                     hash: "h".into(),
                     signature: None,
                     expected_size: None,
-                    etag: None,
+                    validator: None,
                 },
             )
             .unwrap();
@@ -1550,18 +1551,18 @@ mod tests {
             lifecycle.decide_start(1, "https://example/p", "h", None),
             DownloadAction::Resume {
                 offset: 250,
-                etag: None
+                validator: None
             }
         );
     }
 
-    fn downloading(expected_size: Option<u64>, etag: Option<&str>) -> PatchState {
+    fn downloading(expected_size: Option<u64>, validator: Option<&str>) -> PatchState {
         PatchState::Downloading {
             url: "https://example/p".into(),
             hash: "h".into(),
             signature: None,
             expected_size,
-            etag: etag.map(String::from),
+            validator: validator.map(String::from),
         }
     }
 
@@ -1576,14 +1577,22 @@ mod tests {
         // (recorded size, bytes on disk) -> action
         let cases = [
             (Some(250), 250, DownloadAction::Complete),
-            (Some(250), 300, DownloadAction::Fresh),
+            // Longer than the object: the server answers 416 (rule 4).
+            (
+                Some(250),
+                300,
+                DownloadAction::Resume {
+                    offset: 300,
+                    validator: Some("\"e\"".into()),
+                },
+            ),
             (Some(250), 0, DownloadAction::Fresh),
             (
                 Some(250),
                 100,
                 DownloadAction::Resume {
                     offset: 100,
-                    etag: Some("\"e\"".into()),
+                    validator: Some("\"e\"".into()),
                 },
             ),
             (
@@ -1591,7 +1600,7 @@ mod tests {
                 250,
                 DownloadAction::Resume {
                     offset: 250,
-                    etag: Some("\"e\"".into()),
+                    validator: Some("\"e\"".into()),
                 },
             ),
         ];
@@ -1682,7 +1691,7 @@ mod tests {
                     hash: "h".into(),
                     signature: None,
                     expected_size: None,
-                    etag: None,
+                    validator: None,
                 },
             )
             .unwrap();
@@ -1703,7 +1712,7 @@ mod tests {
                     hash: "h".into(),
                     signature: None,
                     expected_size: None,
-                    etag: None,
+                    validator: None,
                 },
             )
             .unwrap();
@@ -1922,7 +1931,7 @@ mod tests {
                 hash: "h".into(),
                 signature: Some("s".into()),
                 expected_size: None,
-                etag: None,
+                validator: None,
             }
         );
     }
@@ -2282,7 +2291,7 @@ mod tests {
                     hash: "h".into(),
                     signature: None,
                     expected_size: None,
-                    etag: None,
+                    validator: None,
                 },
             )
             .unwrap();
@@ -2572,7 +2581,7 @@ mod tests {
                     hash: "h".into(),
                     signature: None,
                     expected_size: None,
-                    etag: None,
+                    validator: None,
                 },
             )
             .unwrap();

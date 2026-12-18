@@ -1226,9 +1226,9 @@ fn download_and_install_patch(
             })?;
             None
         }
-        DownloadAction::Resume { offset, etag } => {
+        DownloadAction::Resume { offset, validator } => {
             shorebird_info!("Resuming download from byte {}", offset);
-            Some(Some(crate::network::Resume { offset, etag }))
+            Some(Some(crate::network::Resume { offset, validator }))
         }
         _ => {
             // A fresh start never trusts bytes left on disk: remove them
@@ -1270,7 +1270,7 @@ fn download_and_install_patch(
                     state.lifecycle_mut().record_download_response(
                         patch.number,
                         response.expected_size,
-                        response.etag.as_deref(),
+                        response.validator.as_deref(),
                     )
                 })
             },
@@ -4278,7 +4278,7 @@ patch_verification: bogus_mode
                     .to_string(),
                 signature: None,
                 expected_size: None,
-                etag: None,
+                validator: None,
             },
             &patch_dir.join("state.json"),
         )
@@ -4355,7 +4355,7 @@ patch_verification: bogus_mode
                 hash: "hash_old".to_string(),
                 signature: None,
                 expected_size: None,
-                etag: None,
+                validator: None,
             },
             &patch_dir.join("state.json"),
         )
@@ -5786,7 +5786,7 @@ mod resume_edge_case_tests {
         setup_hooks_with_download(|_url, dest: &Path, _resume, on_response| {
             on_response(&crate::network::DownloadResponse {
                 expected_size: Some(PATCH_BYTES.len() as u64),
-                etag: None,
+                validator: None,
             })?;
             std::fs::write(dest, PATCH_BYTES)?;
             // The state directory turns read-only as the last byte lands.
@@ -5881,7 +5881,7 @@ mod resume_edge_case_tests {
                 hash: PATCH_HASH.to_string(),
                 signature: None,
                 expected_size: None,
-                etag: None,
+                validator: None,
             },
             &patch_dir.join("state.json"),
         )?;
@@ -7055,12 +7055,11 @@ mod host_field_tests {
 /// launch recovers from: the patch installed with the right bytes, never a
 /// download stuck resuming past its end and never a good patch marked bad.
 ///
-/// Each crash runs in a child process (this test binary, re-run on this one
-/// test) that aborts at crash point N, so nothing after that step runs, as
-/// with `kill -9`. Then another child launches on the same directories, and
-/// this process checks the result. N counts up from 1 until a child finishes
-/// without reaching N, so every crash point, including ones added later, is
-/// covered without a list to maintain.
+/// Each launch runs in a child process (this test binary, re-run on
+/// `crash_point_child`) that can abort at crash point N, so nothing after
+/// that step runs, as with `kill -9`. N counts up from 1 until a launch
+/// finishes without reaching N, so every crash point, including ones added
+/// later, is covered without a list to maintain.
 #[cfg(test)]
 mod crash_point_tests {
     use super::resume_edge_case_tests::{PATCH_BYTES, PATCH_HASH};
@@ -7074,11 +7073,16 @@ mod crash_point_tests {
     const ETAG: &str = "\"patch-1\"";
 
     /// Serves PATCH_BYTES at any path, honoring Range and If-Range as a CDN
-    /// does.
-    fn serve(listener: TcpListener) {
-        for stream in listener.incoming().flatten() {
-            let _ = answer(stream);
-        }
+    /// does. Returns the patch URL.
+    fn start_server() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/patch/1", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let _ = answer(stream);
+            }
+        });
+        url
     }
 
     fn answer(mut stream: TcpStream) -> std::io::Result<()> {
@@ -7123,9 +7127,13 @@ mod crash_point_tests {
         stream.write_all(body)
     }
 
-    /// One app launch that runs an update, in a child process.
-    fn launch_child() {
-        let dir = std::env::var(DIR_ENV).unwrap();
+    /// One app launch that runs an update, when a parent test starts this
+    /// binary on this test. Run directly, it does nothing.
+    #[test]
+    fn crash_point_child() {
+        let Ok(dir) = std::env::var(DIR_ENV) else {
+            return;
+        };
         let dir = Path::new(&dir);
         crate::test_utils::write_fake_apk(
             dir.join("base.apk").to_str().unwrap(),
@@ -7151,10 +7159,17 @@ mod crash_point_tests {
         println!("UPDATE_RESULT={result:?}");
     }
 
-    fn run_child(dir: &Path, url: &str, crash_at: Option<usize>) -> std::process::Output {
+    struct Launch {
+        /// The crash point it stopped at, if it reached the one asked for.
+        crashed_at: Option<String>,
+        result: String,
+        log: String,
+    }
+
+    fn launch(dir: &Path, url: &str, crash_at: Option<usize>) -> Launch {
         let path = module_path!();
         let test = format!(
-            "{}::every_crash_point_recovers",
+            "{}::crash_point_child",
             path.split_once("::").map_or(path, |(_, rest)| rest)
         );
         let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
@@ -7165,64 +7180,183 @@ mod crash_point_tests {
         if let Some(n) = crash_at {
             cmd.env(CRASH_AT_ENV, n.to_string());
         }
-        cmd.output().unwrap()
+        let out = cmd.output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let crashed_at = stderr
+            .lines()
+            .find(|l| l.starts_with("crash point"))
+            .map(str::to_string);
+        assert_eq!(
+            crashed_at.is_none(),
+            out.status.success(),
+            "a launch must either finish or stop at its crash point:\n{stderr}"
+        );
+        let result = stdout
+            .lines()
+            .find(|l| l.contains("UPDATE_RESULT="))
+            .unwrap_or("no result")
+            .to_string();
+        Launch {
+            crashed_at,
+            result,
+            log: format!("{stdout}{stderr}"),
+        }
+    }
+
+    /// Checks a launch that ran to the end left the patch installed.
+    fn assert_installed(dir: &Path, launch: &Launch, history: &str) {
+        assert!(
+            launch.result.contains("UPDATE_RESULT=Ok(UpdateInstalled)")
+                || launch.result.contains("UPDATE_RESULT=Ok(NoUpdate)"),
+            "after {history}, the next launch didn't install the patch: {}",
+            launch.result
+        );
+        let state: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("patches/1/state.json")).unwrap())
+                .unwrap();
+        assert_eq!(state["kind"], "Installed", "after {history}: state {state}");
+        assert_eq!(
+            crate::cache::hash_file(dir.join("patches/1/dlc.vmcode")).unwrap(),
+            PATCH_HASH,
+            "after {history}: wrong installed bytes"
+        );
+    }
+
+    fn copy_dir(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let dest = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir(&entry.path(), &dest);
+            } else {
+                std::fs::copy(entry.path(), dest).unwrap();
+            }
+        }
+    }
+
+    /// Kills a launch from `seed`'s state at every crash point in turn. With
+    /// `kill_recovery`, kills the launch after each of those at every point
+    /// too, before a last launch that must install.
+    /// `expect_log`: lines the launch without a crash must log, to show the
+    /// seeded state takes the path the test means to cover.
+    fn every_point(seed: &dyn Fn(&Path, &str), kill_recovery: bool, expect_log: &[&str]) -> usize {
+        let url = start_server();
+        let mut n = 1;
+        loop {
+            let first = tempfile::TempDir::new().unwrap();
+            seed(first.path(), &url);
+            let crashed = launch(first.path(), &url, Some(n));
+            let Some(step) = crashed.crashed_at else {
+                assert_installed(first.path(), &crashed, "a launch without a crash");
+                for line in expect_log {
+                    assert!(
+                        crashed.log.contains(line),
+                        "never logged {line:?}:\n{}",
+                        crashed.log
+                    );
+                }
+                return n - 1;
+            };
+            if !kill_recovery {
+                let next = launch(first.path(), &url, None);
+                assert_installed(first.path(), &next, &step);
+            } else {
+                let mut m = 1;
+                loop {
+                    let dir = tempfile::TempDir::new().unwrap();
+                    copy_dir(first.path(), dir.path());
+                    let second = launch(dir.path(), &url, Some(m));
+                    let Some(second_step) = second.crashed_at else {
+                        assert_installed(dir.path(), &second, &step);
+                        break;
+                    };
+                    let last = launch(dir.path(), &url, None);
+                    assert_installed(dir.path(), &last, &format!("{step}, then {second_step}"));
+                    m += 1;
+                }
+            }
+            n += 1;
+        }
+    }
+
+    /// Seeds patch 1 as `Downloading` with `bytes` of the download on disk:
+    /// state as an earlier launch left it.
+    fn seed_downloading(dir: &Path, state: serde_json::Value, bytes: &[u8]) {
+        // Without the app's state file a launch starts from nothing.
+        std::fs::write(
+            dir.join("state.json"),
+            serde_json::json!({
+                "client_id": "00000000-0000-4000-8000-000000000001",
+                "release_version": "1.0.0+1",
+                "queued_events": [],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("patches/1")).unwrap();
+        std::fs::write(dir.join("patches/1/state.json"), state.to_string()).unwrap();
+        std::fs::create_dir_all(dir.join("downloads")).unwrap();
+        std::fs::write(dir.join("downloads/1"), bytes).unwrap();
+    }
+
+    fn downloading(url: &str, extra: serde_json::Value) -> serde_json::Value {
+        let mut state = serde_json::json!({
+            "kind": "Downloading",
+            "url": url,
+            "hash": PATCH_HASH,
+            "signature": null,
+        });
+        state
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        state
     }
 
     #[test]
-    fn every_crash_point_recovers() {
-        if std::env::var(DIR_ENV).is_ok() {
-            return launch_child();
-        }
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/patch/1", listener.local_addr().unwrap());
-        std::thread::spawn(move || serve(listener));
+    fn every_crash_point_recovers_even_if_the_recovery_is_killed() {
+        let points = every_point(&|_, _| {}, true, &[]);
+        assert!(points > 10, "too few crash points ({points}) to be real");
+        eprintln!("covered {points} crash points");
+    }
 
-        let mut n = 1;
-        loop {
-            let tmp = tempfile::TempDir::new().unwrap();
-            let crashed = run_child(tmp.path(), &url, Some(n));
-            let crash_log = String::from_utf8_lossy(&crashed.stderr).into_owned();
-            let Some(step) = crash_log
-                .lines()
-                .find(|l| l.starts_with("crash point"))
-                .map(str::to_string)
-            else {
-                // The child got through the whole update without reaching
-                // point n: every point has been covered.
-                let out = String::from_utf8_lossy(&crashed.stdout);
-                assert!(
-                    crashed.status.success() && out.contains("UPDATE_RESULT=Ok(UpdateInstalled)"),
-                    "launch without a crash failed:\n{crash_log}\n{out}"
+    // Rule 4: a 416 discards the file and downloads again in the same
+    // attempt. Kill that restarted download at every point.
+    #[test]
+    fn every_crash_point_in_a_download_restarted_by_416_recovers() {
+        every_point(
+            &|dir, url| {
+                // A whole file with no recorded size, as an older updater
+                // left it: the resume from its end gets a 416.
+                seed_downloading(dir, downloading(url, serde_json::json!({})), &PATCH_BYTES);
+            },
+            false,
+            &["Server can't resume from byte 31 (416)"],
+        );
+    }
+
+    // An If-Range that no longer matches gets the whole object as a 200.
+    // Kill that restarted download at every point.
+    #[test]
+    fn every_crash_point_in_a_download_restarted_by_if_range_mismatch_recovers() {
+        every_point(
+            &|dir, url| {
+                seed_downloading(
+                    dir,
+                    downloading(
+                        url,
+                        serde_json::json!({
+                            "expected_size": PATCH_BYTES.len(),
+                            "validator": "\"old\"",
+                        }),
+                    ),
+                    b"stale bytes",
                 );
-                assert!(n > 10, "too few crash points ({}) to be real", n - 1);
-                eprintln!("covered {} crash points", n - 1);
-                break;
-            };
-            assert!(!crashed.status.success(), "{step}: the child didn't stop");
-
-            let recovered = run_child(tmp.path(), &url, None);
-            let out = String::from_utf8_lossy(&recovered.stdout);
-            let result = out
-                .lines()
-                .find(|l| l.contains("UPDATE_RESULT="))
-                .unwrap_or("no result");
-            assert!(
-                recovered.status.success()
-                    && (result.contains("UPDATE_RESULT=Ok(UpdateInstalled)")
-                        || result.contains("UPDATE_RESULT=Ok(NoUpdate)")),
-                "after {step}, the next launch didn't install the patch: {result}"
-            );
-            let state: serde_json::Value = serde_json::from_slice(
-                &std::fs::read(tmp.path().join("patches/1/state.json")).unwrap(),
-            )
-            .unwrap();
-            assert_eq!(state["kind"], "Installed", "after {step}: state {state}");
-            assert_eq!(
-                crate::cache::hash_file(tmp.path().join("patches/1/dlc.vmcode")).unwrap(),
-                PATCH_HASH,
-                "after {step}: wrong installed bytes"
-            );
-            n += 1;
-        }
+            },
+            false,
+            &["Resuming download from byte 11"],
+        );
     }
 }

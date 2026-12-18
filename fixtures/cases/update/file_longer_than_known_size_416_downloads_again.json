@@ -1,5 +1,5 @@
 {
-  "description": "Resuming sends Range from the bytes on disk plus If-Range with the ETag recorded when the download started, and appends the 206.",
+  "description": "A file on disk longer than the recorded size: the resume asks from its end, the server answers 416, and the file is discarded and downloaded again in the same attempt.",
   "base": {
     "file": "bipatch/text_edit/base.bin"
   },
@@ -17,13 +17,11 @@
         "url": "{{server}}/patches/1.bin",
         "hash": "3dcb171d162d03aa5a957400955a5720d767dda94deaae87b90dafed594e7285",
         "signature": null,
-        "expected_size": 63,
-        "etag": "\"v1\""
+        "expected_size": 63
       }
     },
     "cache/downloads/1": {
-      "file": "bipatch/text_edit/patch.bin",
-      "length": 10
+      "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
     }
   },
   "steps": [
@@ -64,19 +62,29 @@
             "method": "GET",
             "path": "/patches/1.bin",
             "headers": {
-              "range": "bytes=10-",
-              "if-range": "\"v1\""
+              "range": "bytes=70-"
             }
           },
           "response": {
-            "status": 206,
-            "body": {
-              "file": "bipatch/text_edit/patch.bin",
-              "offset": 10
-            },
+            "status": 416,
             "headers": {
-              "Content-Range": "bytes 10-62/63",
-              "ETag": "\"v1\""
+              "Content-Range": "bytes */63"
+            }
+          }
+        },
+        {
+          "request": {
+            "method": "GET",
+            "path": "/patches/1.bin",
+            "headers": {
+              "range": null,
+              "if-range": null
+            }
+          },
+          "response": {
+            "status": 200,
+            "body": {
+              "file": "bipatch/text_edit/patch.bin"
             }
           }
         },

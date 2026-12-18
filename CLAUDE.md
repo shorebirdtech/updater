@@ -29,8 +29,15 @@ The Dart package and the Rust library in the engine ship independently, in eithe
 
 - Patches are zstd/bipatch, never zip. The only zip reading is `library/src/android.rs`: it parses the OS-installed, signed APK and maps `libapp.so` (or inflates it in memory if compressed), never writing entries to disk. Zip path-traversal advisories don't reach it; parsing or inflating ones could, on that trusted input.
 - The updater sends `Accept-Encoding: identity` and builds its HTTP client without gzip, so resume offsets are always raw bytes. `cdn.shorebird.cloud` serves patch files as stored, too.
-- Resume is standard HTTP (RFC 9110 §14). When the response headers arrive, the updater records the object's size and `ETag` in the patch's `Downloading` state, before writing a byte. A file on disk of that size is complete however the attempt ended (killed, a failed state write, a transport error after the last byte), and is never resumed past its end. A resume sends `Range: bytes=<on disk>-` plus `If-Range: <ETag>`; a `206` appends only if its `Content-Range` starts at that offset, and any `200` starts the file fresh. A `416` whose `Content-Range: bytes */N` equals the bytes on disk means the file is complete; any other `416`, or a `206` for the wrong range, discards the file and downloads it whole in the same attempt. A fresh start deletes any old file before its request. An interrupted download resumes on the next download attempt.
-- Every step that changes the disk during download or install calls `crash_point` (`library/src/crash_point.rs`) right after it; `every_crash_point_recovers` kills an update at each one in turn and checks the next launch installs. A new disk step needs the call.
+- Resume is standard HTTP (RFC 9110 §14), by these rules:
+  1. When the response headers arrive, before writing a byte, the updater records the object's total size and its `If-Range` validator (a strong `ETag`, else `Last-Modified`; never a weak `ETag`) in the patch's `Downloading` state. A `200` truncates the old file before the record is written.
+  2. A file on disk at the recorded size installs with no request, however the attempt that wrote it ended.
+  3. Otherwise it sends `Range: bytes=<on disk>-` plus `If-Range`. A `206` appends only if its `Content-Range` starts at that offset and runs to the end of the object; any other `206` is treated as rule 4. A `200` starts the file over.
+  4. A `416` means the updater's state is out of step with the server, whatever its `Content-Range` says: delete the file and download from byte 0 in the same attempt.
+  5. A hash mismatch at install marks the patch Bad.
+  A fresh start deletes any old file before its request. The file is synced before `Downloaded` is recorded. An interrupted download resumes on the next download attempt.
+- The updater stays simple and trusts our servers: it recovers from network, process and device failures, but doesn't defend against our CDN serving wrong bytes with a success status; those fail the hash check and the patch is marked Bad. No retry limits or give-up counters.
+- Every step that changes the disk during download or install calls `crash_point` (`library/src/crash_point.rs`) right after it; the `crash_point_tests` kill an update at each one in turn (and the launch after it, and restarted downloads) and check the next launch installs. A new disk step needs the call.
 - `HEAD` on the CDN returns `405`; probe it by hand with `curl -sS -D - -o /dev/null <url>`.
 
 ## HTTP
