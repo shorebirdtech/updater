@@ -1457,10 +1457,56 @@ fn install_downloaded_patch(
     let installed_path =
         lifecycle::installed_artifact_path(Path::new(&config.storage_dir), patch_number);
 
+    // Another process (the updater lock is per process) may be installing
+    // the same patch. Inflate into a file only this process writes, check
+    // that file, and only then move it into place: a concurrent writer of
+    // `dlc.vmcode` can't make this process see a hash mismatch and
+    // tombstone a good patch, and readers never see a half-written file.
+    let staging = installed_path.with_file_name(format!(
+        "{}.{}.tmp",
+        installed_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        std::process::id()
+    ));
+    let result = inflate_and_check(config, patch_number, hash, download_path, &staging);
+    if result.is_err() {
+        let _ = fs::remove_file(&staging);
+    }
+    result?;
+    if let Err(e) = fs::rename(&staging, &installed_path) {
+        let _ = fs::remove_file(&staging);
+        return Err(e).with_file_context(FileOperation::RenameFile, &installed_path);
+    }
+    crate::crash_point::crash_point("installed patch renamed into place");
+
+    let installed_size = std::fs::metadata(&installed_path)?.len();
+    if let Some(manifest_ref) = asset_manifest {
+        install_patch_assets(config, patch_number, manifest_ref, true)?;
+    }
+    finalize_installed_patch(config, patch_number, Some(installed_size))
+}
+
+/// Inflates `download_path` into `output_path` and checks the result's hash,
+/// tombstoning the patch only when its bytes are bad.
+fn inflate_and_check(
+    config: &UpdateConfig,
+    patch_number: usize,
+    hash: &str,
+    download_path: &Path,
+    output_path: &Path,
+) -> anyhow::Result<()> {
     let patch_base_rs = patch_base(config)?;
-    let inflated = inflate(download_path, patch_base_rs, &installed_path);
+    let inflated = inflate(download_path, patch_base_rs, output_path);
     crate::crash_point::crash_point("patch inflated");
     if let Err(e) = inflated {
+        // The compressed bytes are gone: another process installed this
+        // patch and removed them after this one decided to install. That
+        // says nothing about the patch; don't tombstone it.
+        if !download_path.exists() {
+            return Err(e).context("The downloaded patch was removed before install");
+        }
         // Inflate failed — bytes won't decompress. Deterministically bad.
         // The error is returned as-is (message-preserving): content problems are
         // already tagged `CorruptPatch` inside `validate_compressed_patch`, and a
@@ -1469,7 +1515,7 @@ fn install_downloaded_patch(
         return Err(e);
     }
 
-    if let Err(e) = check_hash(&installed_path, hash).with_context(|| {
+    if let Err(e) = check_hash(output_path, hash).with_context(|| {
         format!(
             "This app reports version {}, but the binary is different from \
         the version {} that was submitted to Shorebird.",
@@ -1482,12 +1528,7 @@ fn install_downloaded_patch(
         mark_patch_bad(patch_number, BadReason::InstallHashMismatch);
         return Err(e);
     }
-
-    let installed_size = std::fs::metadata(&installed_path)?.len();
-    if let Some(manifest_ref) = asset_manifest {
-        install_patch_assets(config, patch_number, manifest_ref, true)?;
-    }
-    finalize_installed_patch(config, patch_number, Some(installed_size))
+    Ok(())
 }
 
 fn finalize_installed_patch(
@@ -6182,6 +6223,99 @@ mod resume_edge_case_tests {
             }
         ));
 
+        Ok(())
+    }
+
+    /// Sets up patch 1 as `Downloaded` with its compressed bytes on disk,
+    /// and returns (config, download path, installed path).
+    fn downloaded_patch_1(
+        tmp_dir: &TempDir,
+    ) -> Result<(
+        crate::config::UpdateConfig,
+        std::path::PathBuf,
+        std::path::PathBuf,
+    )> {
+        init_for_testing(tmp_dir, None);
+        let apk_path = tmp_dir.path().join("base.apk");
+        write_fake_apk(apk_path.to_str().unwrap(), "hello world".as_bytes());
+        let config = crate::config::with_config(|c| Ok(c.clone()))?;
+        let download = tmp_dir.path().join("downloads/1");
+        fs::create_dir_all(download.parent().unwrap())?;
+        fs::write(&download, PATCH_BYTES)?;
+        let patch_dir = tmp_dir.path().join("patches/1");
+        fs::create_dir_all(&patch_dir)?;
+        crate::cache::disk_io::write(
+            &crate::cache::lifecycle::PatchState::Downloaded {
+                url: "http://example.com/patch/1".to_string(),
+                hash: PATCH_HASH.to_string(),
+                signature: None,
+                size: PATCH_BYTES.len() as u64,
+            },
+            &patch_dir.join("state.json"),
+        )?;
+        Ok((config, download, patch_dir.join("dlc.vmcode")))
+    }
+
+    fn patch_1_state(tmp_dir: &TempDir) -> crate::cache::lifecycle::PatchState {
+        crate::cache::disk_io::read(&tmp_dir.path().join("patches/1/state.json")).unwrap()
+    }
+
+    /// Two processes installing the same patch at once (the updater lock is
+    /// per process). Another process writing `dlc.vmcode` while this one
+    /// inflates and hash-checks it must not make this one see a hash
+    /// mismatch and tombstone a good patch, deleting the other's install.
+    #[serial]
+    #[test]
+    fn install_is_not_corrupted_by_another_process_writing_the_artifact() -> Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        for _ in 0..20 {
+            let tmp_dir = TempDir::new().unwrap();
+            let (config, download, installed) = downloaded_patch_1(&tmp_dir)?;
+            let stop = Arc::new(AtomicBool::new(false));
+            let other = {
+                let stop = stop.clone();
+                let installed = installed.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        // The other process's inflate: create, then write.
+                        let _ = fs::write(&installed, b"partial output of another inflate");
+                    }
+                })
+            };
+            let result = super::install_downloaded_patch(&config, 1, PATCH_HASH, &download, None);
+            stop.store(true, Ordering::Relaxed);
+            other.join().unwrap();
+            assert_eq!(result?, crate::UpdateStatus::UpdateInstalled);
+            assert!(matches!(
+                patch_1_state(&tmp_dir),
+                crate::cache::lifecycle::PatchState::Installed { .. }
+            ));
+        }
+        Ok(())
+    }
+
+    /// Two processes installing the same patch: the first finishes and
+    /// deletes the compressed download, then the second gets to inflate. The
+    /// second fails, but must not tombstone the patch the first installed.
+    #[serial]
+    #[test]
+    fn install_after_another_process_installed_keeps_its_install() -> Result<()> {
+        let tmp_dir = TempDir::new().unwrap();
+        let (config, download, installed) = downloaded_patch_1(&tmp_dir)?;
+        // The first process installs.
+        assert_eq!(
+            super::install_downloaded_patch(&config, 1, PATCH_HASH, &download, None)?,
+            crate::UpdateStatus::UpdateInstalled
+        );
+        assert!(!download.exists(), "install removes the download");
+        // The second, which decided `Complete` before that, now installs.
+        assert!(super::install_downloaded_patch(&config, 1, PATCH_HASH, &download, None).is_err());
+        assert!(matches!(
+            patch_1_state(&tmp_dir),
+            crate::cache::lifecycle::PatchState::Installed { .. }
+        ));
+        assert!(installed.exists(), "the first process's install stays");
         Ok(())
     }
 
