@@ -1172,7 +1172,7 @@ fn verify_sig(config: &UpdateConfig, n: usize, hash: &str, sig: Option<&str>) ->
 }
 
 fn download_verified(hooks: &NetworkHooks, url: &str, dest: &Path, hash: &str) -> Result<()> {
-    let dl = download_to_path(hooks, url, dest, 0)?;
+    let dl = download_to_path(hooks, url, dest, None, &mut |_| Ok(()))?;
     if dl.content_length.is_some_and(|exp| dl.total_bytes != exp) {
         return Err(UpdateError::BadServerResponse).context("Download size mismatch");
     }
@@ -1211,26 +1211,50 @@ fn download_and_install_patch(
     let download_path =
         lifecycle::download_artifact_path(Path::new(&config.download_dir), patch.number);
 
-    if !matches!(action, DownloadAction::Complete) {
-        let resume_from = match action {
-            DownloadAction::Resume { offset } => {
-                shorebird_info!("Resuming download from byte {}", offset);
-                offset
+    let resume = match action {
+        DownloadAction::Complete => {
+            // Every byte is on disk already: a prior attempt finished the
+            // download, whether or not it got to record that.
+            shorebird_info!("Prior download already complete; skipping fetch.");
+            let size = std::fs::metadata(&download_path)
+                .with_file_context(FileOperation::GetMetadata, &download_path)?
+                .len();
+            with_mut_state(|state| {
+                state
+                    .lifecycle_mut()
+                    .record_download_complete(patch.number, size)
+            })?;
+            None
+        }
+        DownloadAction::Resume { offset, validator } => {
+            shorebird_info!("Resuming download from byte {}", offset);
+            Some(Some(crate::network::Resume { offset, validator }))
+        }
+        _ => {
+            // A fresh start never trusts bytes left on disk: remove them
+            // before the request, so one that fails before any response
+            // can't leave an old file to resume past its end.
+            if let Err(e) = std::fs::remove_file(&download_path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    return Err(e).with_file_context(FileOperation::DeleteFile, &download_path);
+                }
             }
-            _ => 0,
-        };
+            crate::crash_point::crash_point("stale download removed");
+            // Record `Downloading` *before* the network call so we can detect
+            // partial files on the next attempt and resume.
+            with_mut_state(|state| {
+                state.lifecycle_mut().record_download_started(
+                    patch.number,
+                    download_url,
+                    hash,
+                    patch.hash_signature.as_deref(),
+                )
+            })?;
+            Some(None)
+        }
+    };
 
-        // Record `Downloading` *before* the network call so we can detect
-        // partial files on the next attempt and resume.
-        with_mut_state(|state| {
-            state.lifecycle_mut().record_download_started(
-                patch.number,
-                download_url,
-                hash,
-                patch.hash_signature.as_deref(),
-            )
-        })?;
-
+    if let Some(resume) = resume {
         if let Some(parent) = download_path.parent() {
             std::fs::create_dir_all(parent).with_file_context(FileOperation::CreateDir, parent)?;
         }
@@ -1240,17 +1264,26 @@ fn download_and_install_patch(
             &config.network_hooks,
             download_url,
             &download_path,
-            resume_from,
+            resume.as_ref(),
+            &mut |response| {
+                with_mut_state(|state| {
+                    state.lifecycle_mut().record_download_response(
+                        patch.number,
+                        response.expected_size,
+                        response.validator.as_deref(),
+                    )
+                })
+            },
         )?;
 
-        // Server-side bug check: when the server told us Content-Length
+        // Server-side bug check: when the server told us the object's size
         // ahead of time but delivered a different number of bytes,
         // surface the contract violation directly instead of letting it
         // surface obliquely through inflate failure.
         if let Some(expected) = dl_result.content_length {
             if dl_result.total_bytes != expected {
                 let _ = with_mut_state(|state| state.uninstall_patch(patch.number));
-                // Server declared a Content-Length it did not deliver: a server
+                // Server declared a size it did not deliver: a server
                 // contract violation, tagged so the classifier reports `Server`.
                 return Err(UpdateError::BadServerResponse).context(format!(
                     "Download size mismatch: expected {expected} bytes, got {}",
@@ -1260,17 +1293,12 @@ fn download_and_install_patch(
         }
 
         // Transition to `Downloaded`. The recorded size is the actual
-        // on-disk byte count, not the server's Content-Length — chunked
-        // responses don't send the latter and the lifecycle relies on
-        // the state itself (not size comparisons) to distinguish
-        // complete from partial.
+        // on-disk byte count.
         with_mut_state(|state| {
             state
                 .lifecycle_mut()
                 .record_download_complete(patch.number, dl_result.total_bytes)
         })?;
-    } else {
-        shorebird_info!("Prior download already complete; skipping fetch.");
     }
 
     install_downloaded_patch(
@@ -1401,7 +1429,9 @@ fn install_downloaded_patch(
         lifecycle::installed_artifact_path(Path::new(&config.storage_dir), patch_number);
 
     let patch_base_rs = patch_base(config)?;
-    if let Err(e) = inflate(download_path, patch_base_rs, &installed_path) {
+    let inflated = inflate(download_path, patch_base_rs, &installed_path);
+    crate::crash_point::crash_point("patch inflated");
+    if let Err(e) = inflated {
         // Inflate failed — bytes won't decompress. Deterministically bad.
         // The error is returned as-is (message-preserving): content problems are
         // already tagged `CorruptPatch` inside `validate_compressed_patch`, and a
@@ -1783,6 +1813,7 @@ where
     );
     let output_file_w =
         fs::File::create(output_path).with_file_context(FileOperation::CreateFile, output_path)?;
+    crate::crash_point::crash_point("inflate output created");
 
     // Probe the base size by seeking to end, then reset. This also gives us
     // the first chance to discover problems with the base reader (e.g. an iOS
@@ -2333,20 +2364,21 @@ mod tests {
     /// Like [`init_for_testing`], with `extra_yaml` appended to the
     /// shorebird.yaml (e.g. `patch_public_key` / `patch_verification`).
     pub fn init_for_testing_with_yaml(tmp_dir: &TempDir, base_url: Option<&str>, extra_yaml: &str) {
+        init_for_testing_at(tmp_dir.path(), base_url, extra_yaml);
+    }
+
+    /// Like [`init_for_testing_with_yaml`], in a directory that outlives
+    /// this process (a crash test's child process).
+    pub fn init_for_testing_at(dir: &Path, base_url: Option<&str>, extra_yaml: &str) {
         testing_reset_config();
-        let cache_dir = tmp_dir.path().to_str().unwrap().to_string();
+        let cache_dir = dir.to_str().unwrap().to_string();
         let mut yaml = "app_id: 1234".to_string();
         if let Some(url) = base_url {
             yaml += &format!("\nbase_url: {}", url);
         }
         yaml += extra_yaml;
 
-        let libapp_path = tmp_dir
-            .path()
-            .join("lib/arch/libapp.so")
-            .to_str()
-            .unwrap()
-            .to_string();
+        let libapp_path = dir.join("lib/arch/libapp.so").to_str().unwrap().to_string();
 
         crate::init(
             crate::AppConfig {
@@ -3524,7 +3556,7 @@ patch_verification: bogus_mode
                     rolled_back_patch_numbers: None,
                 })
             },
-            |_url, dest: &Path, _resume_from: u64| {
+            |_url, dest: &Path, _resume, _on_response| {
                 // Write 10 bytes but claim the server said 9999.
                 let data = vec![0u8; 10];
                 std::fs::write(dest, &data)?;
@@ -3626,7 +3658,7 @@ patch_verification: bogus_mode
                     rolled_back_patch_numbers: None,
                 })
             },
-            |_url, dest: &Path, _resume_from: u64| {
+            |_url, dest: &Path, _resume, _on_response| {
                 DOWNLOADS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 std::fs::write(dest, HELLO_TESTS_PATCH)?;
                 Ok(crate::network::DownloadResult {
@@ -4245,6 +4277,8 @@ patch_verification: bogus_mode
                 hash: "bb8f1d041a5cdc259055afe9617136799543e0a7a86f86db82f8c1fadbd8cc45"
                     .to_string(),
                 signature: None,
+                expected_size: None,
+                validator: None,
             },
             &patch_dir.join("state.json"),
         )
@@ -4320,6 +4354,8 @@ patch_verification: bogus_mode
                 url: "http://old-cdn.example.com/patch/1".to_string(),
                 hash: "hash_old".to_string(),
                 signature: None,
+                expected_size: None,
+                validator: None,
             },
             &patch_dir.join("state.json"),
         )
@@ -4357,7 +4393,7 @@ patch_verification: bogus_mode
                 // If we have not yet finished with the config lock, this test has failed.
                 unreachable!("If the test has not terminated before this, set_config is likely being blocked by a patch check request, which should not happen");
             },
-            download_to_path_fn: |_url, _dest: &Path, _resume_from: u64| {
+            download_to_path_fn: |_url, _dest: &Path, _resume, _on_response| {
                 Ok(crate::network::DownloadResult {
                     total_bytes: 0,
                     content_length: None,
@@ -5423,7 +5459,7 @@ mod download_validation_tests {
                     rolled_back_patch_numbers: None,
                 })
             },
-            |_url, _dest: &Path, _resume_from: u64| {
+            |_url, _dest: &Path, _resume, _on_response| {
                 anyhow::bail!("Network connection lost");
             },
             |_url, _event| Ok(()),
@@ -5465,7 +5501,7 @@ mod download_validation_tests {
                     rolled_back_patch_numbers: None,
                 })
             },
-            |_url, dest: &Path, _resume_from: u64| {
+            |_url, dest: &Path, _resume, _on_response| {
                 // Write an empty file.
                 std::fs::write(dest, b"")?;
                 Ok(DownloadResult {
@@ -5508,7 +5544,7 @@ mod download_validation_tests {
                     rolled_back_patch_numbers: None,
                 })
             },
-            |_url, dest: &Path, _resume_from: u64| {
+            |_url, dest: &Path, _resume, _on_response| {
                 // Write non-zstd data.
                 std::fs::write(dest, b"this is definitely not zstd compressed data!!")?;
                 Ok(DownloadResult {
@@ -5546,7 +5582,7 @@ mod download_validation_tests {
                     rolled_back_patch_numbers: None,
                 })
             },
-            |_url, _dest: &Path, _resume_from: u64| {
+            |_url, _dest: &Path, _resume, _on_response| {
                 panic!("Should not attempt download");
             },
             |_url, _event| Ok(()),
@@ -5579,7 +5615,7 @@ mod download_validation_tests {
             |_url, _request| {
                 anyhow::bail!("DNS resolution failed");
             },
-            |_url, _dest: &Path, _resume_from: u64| {
+            |_url, _dest: &Path, _resume, _on_response| {
                 panic!("Should not attempt download");
             },
             |_url, _event| Ok(()),
@@ -5711,11 +5747,12 @@ mod resume_edge_case_tests {
     };
 
     // The known-good patch bytes: `string_patch "hello world" "hello tests"`.
-    const PATCH_BYTES: [u8; 31] = [
+    pub(super) const PATCH_BYTES: [u8; 31] = [
         40, 181, 47, 253, 0, 128, 177, 0, 0, 223, 177, 0, 0, 0, 16, 0, 0, 6, 0, 0, 0, 0, 0, 0, 5,
         116, 101, 115, 116, 115, 0,
     ];
-    const PATCH_HASH: &str = "bb8f1d041a5cdc259055afe9617136799543e0a7a86f86db82f8c1fadbd8cc45";
+    pub(super) const PATCH_HASH: &str =
+        "bb8f1d041a5cdc259055afe9617136799543e0a7a86f86db82f8c1fadbd8cc45";
 
     /// Helper: set up network hooks with a patch check returning patch 1,
     /// and a custom download function.
@@ -5731,6 +5768,42 @@ mod resume_edge_case_tests {
             download_fn,
             |_url, _event| Ok(()),
         );
+    }
+
+    // Way in #4: every byte is on disk but writing `Downloaded` fails (here
+    // a read-only state directory; disk full does the same). The next
+    // attempt installs from the bytes on disk without downloading again.
+    #[cfg(unix)]
+    #[serial]
+    #[test]
+    fn failed_downloaded_write_completes_on_next_attempt() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp_dir = TempDir::new().unwrap();
+        init_for_testing(&tmp_dir, None);
+        let apk_path = tmp_dir.path().join("base.apk");
+        write_fake_apk(apk_path.to_str().unwrap(), "hello world".as_bytes());
+
+        setup_hooks_with_download(|_url, dest: &Path, _resume, on_response| {
+            on_response(&crate::network::DownloadResponse {
+                expected_size: Some(PATCH_BYTES.len() as u64),
+                validator: None,
+            })?;
+            std::fs::write(dest, PATCH_BYTES)?;
+            // The state directory turns read-only as the last byte lands.
+            let patch_dir = dest.parent().unwrap().parent().unwrap().join("patches/1");
+            std::fs::set_permissions(&patch_dir, std::fs::Permissions::from_mode(0o555))?;
+            Ok(crate::network::DownloadResult {
+                total_bytes: PATCH_BYTES.len() as u64,
+                content_length: Some(PATCH_BYTES.len() as u64),
+            })
+        });
+        assert!(crate::update(None).is_err());
+
+        let patch_dir = tmp_dir.path().join("patches/1");
+        fs::set_permissions(&patch_dir, fs::Permissions::from_mode(0o755))?;
+        setup_hooks_with_download(crate::network::UNEXPECTED_DOWNLOAD);
+        assert_eq!(crate::update(None)?, crate::UpdateStatus::UpdateInstalled);
+        Ok(())
     }
 
     /// When a sidecar exists from a prior attempt but the partial file has
@@ -5761,7 +5834,8 @@ mod resume_edge_case_tests {
         )?;
         // Note: patches/1/download itself does NOT exist — file was deleted.
 
-        setup_hooks_with_download(|_url, dest: &Path, resume_from: u64| {
+        setup_hooks_with_download(|_url, dest: &Path, resume, _on_response| {
+            let resume_from = resume.map_or(0, |r| r.offset);
             // Should start fresh since partial file is missing.
             assert_eq!(
                 resume_from, 0,
@@ -5806,11 +5880,13 @@ mod resume_edge_case_tests {
                 url: "http://example.com/patch/1".to_string(),
                 hash: PATCH_HASH.to_string(),
                 signature: None,
+                expected_size: None,
+                validator: None,
             },
             &patch_dir.join("state.json"),
         )?;
 
-        setup_hooks_with_download(|_url, dest: &Path, _resume_from: u64| {
+        setup_hooks_with_download(|_url, dest: &Path, _resume, _on_response| {
             // Simulate server ignoring Range: write the full file
             // (as download_to_path_default would on a 200 response).
             fs::write(dest, PATCH_BYTES)?;
@@ -5843,7 +5919,7 @@ mod resume_edge_case_tests {
         let apk_path = tmp_dir.path().join("base.apk");
         write_fake_apk(apk_path.to_str().unwrap(), base.as_bytes());
 
-        setup_hooks_with_download(|_url, dest: &Path, _resume_from: u64| {
+        setup_hooks_with_download(|_url, dest: &Path, _resume, _on_response| {
             // Write partial data then fail.
             fs::write(dest, &PATCH_BYTES[..10])?;
             anyhow::bail!("Connection reset by peer");
@@ -5885,14 +5961,15 @@ mod resume_edge_case_tests {
         const SPLIT_AT: usize = 10;
 
         // First attempt: write partial data then fail.
-        setup_hooks_with_download(|_url, dest: &Path, _resume_from: u64| {
+        setup_hooks_with_download(|_url, dest: &Path, _resume, _on_response| {
             fs::write(dest, &PATCH_BYTES[..SPLIT_AT])?;
             anyhow::bail!("Connection timeout");
         });
         let _ = crate::update(None); // Expected to fail.
 
         // Second attempt: should resume from SPLIT_AT.
-        setup_hooks_with_download(|_url, dest: &Path, resume_from: u64| {
+        setup_hooks_with_download(|_url, dest: &Path, resume, _on_response| {
+            let resume_from = resume.map_or(0, |r| r.offset);
             assert_eq!(
                 resume_from, SPLIT_AT as u64,
                 "Expected to resume from byte {SPLIT_AT}"
@@ -5928,7 +6005,7 @@ mod resume_edge_case_tests {
         let apk_path = tmp_dir.path().join("base.apk");
         write_fake_apk(apk_path.to_str().unwrap(), base.as_bytes());
 
-        setup_hooks_with_download(|_url, dest: &Path, _resume_from: u64| {
+        setup_hooks_with_download(|_url, dest: &Path, _resume, _on_response| {
             // Write garbage that will fail zstd magic check during inflate.
             fs::write(dest, b"this is not zstd data and never will be xx")?;
             Ok(DownloadResult {
@@ -6859,7 +6936,7 @@ mod host_field_tests {
         let hooks = || {
             testing_set_network_hooks(
                 |_, _| Ok(serde_json::from_str(&RESP.lock().unwrap())?),
-                |url, dest, _| {
+                |url, dest, _, _| {
                     GETS.lock().unwrap().push(url.into());
                     let b: &[u8] = match url {
                         "http://c/1/m" | "http://c/2/m" => M1.as_bytes(),
@@ -6971,5 +7048,315 @@ mod host_field_tests {
         set_offer(2, &code, M1H, r#","hash_signature":"other-sig""#);
         assert!(super::check_for_downloadable_update(None).unwrap());
         assert_eq!(err(), UpdateError::InvalidSignature);
+    }
+}
+
+/// A process killed at any step of an update must leave state the next
+/// launch recovers from: the patch installed with the right bytes, never a
+/// download stuck resuming past its end and never a good patch marked bad.
+///
+/// Each launch runs in a child process (this test binary, re-run on
+/// `crash_point_child`) that can abort at crash point N, so nothing after
+/// that step runs, as with `kill -9`. N counts up from 1 until a launch
+/// finishes without reaching N, so every crash point, including ones added
+/// later, is covered without a list to maintain.
+#[cfg(test)]
+mod crash_point_tests {
+    use super::resume_edge_case_tests::{PATCH_BYTES, PATCH_HASH};
+    use crate::crash_point::CRASH_AT_ENV;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::path::Path;
+
+    const DIR_ENV: &str = "SHOREBIRD_TEST_CRASH_DIR";
+    const URL_ENV: &str = "SHOREBIRD_TEST_CRASH_URL";
+    const ETAG: &str = "\"patch-1\"";
+
+    /// Serves PATCH_BYTES at any path, honoring Range and If-Range as a CDN
+    /// does. Returns the patch URL.
+    fn start_server() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/patch/1", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let _ = answer(stream);
+            }
+        });
+        url
+    }
+
+    fn answer(mut stream: TcpStream) -> std::io::Result<()> {
+        let mut reader = BufReader::new(stream.try_clone()?);
+        let (mut range, mut if_range) = (None, None);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 || line == "\r\n" {
+                break;
+            }
+            let lower = line.to_ascii_lowercase();
+            if let Some(v) = lower.strip_prefix("range: bytes=") {
+                range = v.trim().trim_end_matches('-').parse::<usize>().ok();
+            } else if lower.starts_with("if-range:") {
+                if_range = Some(line["if-range:".len()..].trim().to_string());
+            }
+        }
+        let size = PATCH_BYTES.len();
+        let range = range.filter(|_| if_range.as_deref().is_none_or(|e| e == ETAG));
+        let (head, body): (String, &[u8]) = match range {
+            Some(start) if start >= size => (
+                format!(
+                    "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{size}\r\nContent-Length: 0\r\n"
+                ),
+                &[],
+            ),
+            Some(start) => (
+                format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{}/{size}\r\nContent-Length: {}\r\nETag: {ETAG}\r\n",
+                    size - 1,
+                    size - start
+                ),
+                &PATCH_BYTES[start..],
+            ),
+            None => (
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nETag: {ETAG}\r\n"),
+                &PATCH_BYTES[..],
+            ),
+        };
+        stream.write_all(format!("{head}Connection: close\r\n\r\n").as_bytes())?;
+        stream.write_all(body)
+    }
+
+    /// One app launch that runs an update, when a parent test starts this
+    /// binary on this test. Run directly, it does nothing.
+    #[test]
+    fn crash_point_child() {
+        let Ok(dir) = std::env::var(DIR_ENV) else {
+            return;
+        };
+        let dir = Path::new(&dir);
+        crate::test_utils::write_fake_apk(
+            dir.join("base.apk").to_str().unwrap(),
+            "hello world".as_bytes(),
+        );
+        crate::updater::tests::init_for_testing_at(dir, None, "");
+        crate::network::testing_set_network_hooks(
+            |_url, _request| {
+                Ok(crate::network::PatchCheckResponse {
+                    patch_available: true,
+                    patch: Some(crate::Patch::code(
+                        1,
+                        std::env::var(URL_ENV).unwrap(),
+                        PATCH_HASH,
+                    )),
+                    rolled_back_patch_numbers: None,
+                })
+            },
+            crate::network::download_to_path_default,
+            |_url, _event| Ok(()),
+        );
+        let result = crate::update(None);
+        println!("UPDATE_RESULT={result:?}");
+    }
+
+    struct Launch {
+        /// The crash point it stopped at, if it reached the one asked for.
+        crashed_at: Option<String>,
+        result: String,
+        log: String,
+    }
+
+    fn launch(dir: &Path, url: &str, crash_at: Option<usize>) -> Launch {
+        let path = module_path!();
+        let test = format!(
+            "{}::crash_point_child",
+            path.split_once("::").map_or(path, |(_, rest)| rest)
+        );
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([test.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+            .env(DIR_ENV, dir)
+            .env(URL_ENV, url)
+            .env_remove(CRASH_AT_ENV);
+        if let Some(n) = crash_at {
+            cmd.env(CRASH_AT_ENV, n.to_string());
+        }
+        let out = cmd.output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let crashed_at = stderr
+            .lines()
+            .find(|l| l.starts_with("crash point"))
+            .map(str::to_string);
+        assert_eq!(
+            crashed_at.is_none(),
+            out.status.success(),
+            "a launch must either finish or stop at its crash point:\n{stderr}"
+        );
+        let result = stdout
+            .lines()
+            .find(|l| l.contains("UPDATE_RESULT="))
+            .unwrap_or("no result")
+            .to_string();
+        Launch {
+            crashed_at,
+            result,
+            log: format!("{stdout}{stderr}"),
+        }
+    }
+
+    /// Checks a launch that ran to the end left the patch installed.
+    fn assert_installed(dir: &Path, launch: &Launch, history: &str) {
+        assert!(
+            launch.result.contains("UPDATE_RESULT=Ok(UpdateInstalled)")
+                || launch.result.contains("UPDATE_RESULT=Ok(NoUpdate)"),
+            "after {history}, the next launch didn't install the patch: {}",
+            launch.result
+        );
+        let state: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("patches/1/state.json")).unwrap())
+                .unwrap();
+        assert_eq!(state["kind"], "Installed", "after {history}: state {state}");
+        assert_eq!(
+            crate::cache::hash_file(dir.join("patches/1/dlc.vmcode")).unwrap(),
+            PATCH_HASH,
+            "after {history}: wrong installed bytes"
+        );
+    }
+
+    fn copy_dir(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let dest = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir(&entry.path(), &dest);
+            } else {
+                std::fs::copy(entry.path(), dest).unwrap();
+            }
+        }
+    }
+
+    /// Kills a launch from `seed`'s state at every crash point in turn. With
+    /// `kill_recovery`, kills the launch after each of those at every point
+    /// too, before a last launch that must install.
+    /// `expect_log`: lines the launch without a crash must log, to show the
+    /// seeded state takes the path the test means to cover.
+    fn every_point(seed: &dyn Fn(&Path, &str), kill_recovery: bool, expect_log: &[&str]) -> usize {
+        let url = start_server();
+        let mut n = 1;
+        loop {
+            let first = tempfile::TempDir::new().unwrap();
+            seed(first.path(), &url);
+            let crashed = launch(first.path(), &url, Some(n));
+            let Some(step) = crashed.crashed_at else {
+                assert_installed(first.path(), &crashed, "a launch without a crash");
+                for line in expect_log {
+                    assert!(
+                        crashed.log.contains(line),
+                        "never logged {line:?}:\n{}",
+                        crashed.log
+                    );
+                }
+                return n - 1;
+            };
+            if !kill_recovery {
+                let next = launch(first.path(), &url, None);
+                assert_installed(first.path(), &next, &step);
+            } else {
+                let mut m = 1;
+                loop {
+                    let dir = tempfile::TempDir::new().unwrap();
+                    copy_dir(first.path(), dir.path());
+                    let second = launch(dir.path(), &url, Some(m));
+                    let Some(second_step) = second.crashed_at else {
+                        assert_installed(dir.path(), &second, &step);
+                        break;
+                    };
+                    let last = launch(dir.path(), &url, None);
+                    assert_installed(dir.path(), &last, &format!("{step}, then {second_step}"));
+                    m += 1;
+                }
+            }
+            n += 1;
+        }
+    }
+
+    /// Seeds patch 1 as `Downloading` with `bytes` of the download on disk:
+    /// state as an earlier launch left it.
+    fn seed_downloading(dir: &Path, state: serde_json::Value, bytes: &[u8]) {
+        // Without the app's state file a launch starts from nothing.
+        std::fs::write(
+            dir.join("state.json"),
+            serde_json::json!({
+                "client_id": "00000000-0000-4000-8000-000000000001",
+                "release_version": "1.0.0+1",
+                "queued_events": [],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("patches/1")).unwrap();
+        std::fs::write(dir.join("patches/1/state.json"), state.to_string()).unwrap();
+        std::fs::create_dir_all(dir.join("downloads")).unwrap();
+        std::fs::write(dir.join("downloads/1"), bytes).unwrap();
+    }
+
+    fn downloading(url: &str, extra: serde_json::Value) -> serde_json::Value {
+        let mut state = serde_json::json!({
+            "kind": "Downloading",
+            "url": url,
+            "hash": PATCH_HASH,
+            "signature": null,
+        });
+        state
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        state
+    }
+
+    #[test]
+    fn every_crash_point_recovers_even_if_the_recovery_is_killed() {
+        let points = every_point(&|_, _| {}, true, &[]);
+        assert!(points > 10, "too few crash points ({points}) to be real");
+        eprintln!("covered {points} crash points");
+    }
+
+    // Rule 4: a 416 discards the file and downloads again in the same
+    // attempt. Kill that restarted download at every point.
+    #[test]
+    fn every_crash_point_in_a_download_restarted_by_416_recovers() {
+        every_point(
+            &|dir, url| {
+                // A whole file with no recorded size, as an older updater
+                // left it: the resume from its end gets a 416.
+                seed_downloading(dir, downloading(url, serde_json::json!({})), &PATCH_BYTES);
+            },
+            false,
+            &["Server can't resume from byte 31 (416)"],
+        );
+    }
+
+    // An If-Range that no longer matches gets the whole object as a 200.
+    // Kill that restarted download at every point.
+    #[test]
+    fn every_crash_point_in_a_download_restarted_by_if_range_mismatch_recovers() {
+        every_point(
+            &|dir, url| {
+                seed_downloading(
+                    dir,
+                    downloading(
+                        url,
+                        serde_json::json!({
+                            "expected_size": PATCH_BYTES.len(),
+                            "validator": "\"old\"",
+                        }),
+                    ),
+                    b"stale bytes",
+                );
+            },
+            false,
+            &["Resuming download from byte 11"],
+        );
     }
 }

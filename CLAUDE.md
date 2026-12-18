@@ -29,7 +29,14 @@ The Dart package and the Rust library in the engine ship independently, in eithe
 
 - Patches are zstd/bipatch, never zip. The only zip reading is `library/src/android.rs`: it parses the OS-installed, signed APK and maps `libapp.so` (or inflates it in memory if compressed), never writing entries to disk. Zip path-traversal advisories don't reach it; parsing or inflating ones could, on that trusted input.
 - The updater sends `Accept-Encoding: identity` and builds its HTTP client without gzip, so resume offsets are always raw bytes. `cdn.shorebird.cloud` serves patch files as stored, too.
-- A `Range` request gets `206` with `Content-Range` and appends; any `200` makes the updater start the file fresh. An interrupted download resumes on the next download attempt.
+- Resume is standard HTTP (RFC 9110 §14), by these rules:
+  1. When the response headers arrive, before writing a byte, the updater records the object's total size and its `If-Range` validator (a strong `ETag`, else `Last-Modified`; never a weak `ETag`) in the patch's `Downloading` state. A `200` truncates the old file before the record is written.
+  2. A file on disk at the recorded size installs with no request, however the attempt that wrote it ended.
+  3. Otherwise it sends `Range: bytes=<on disk>-` plus `If-Range`. A `206` appends only if its `Content-Range` starts at that offset and runs to the end of the object; any other `206` is treated as rule 4. A `200` starts the file over.
+  4. A `416` means the updater's state is out of step with the server, whatever its `Content-Range` says: delete the file and download from byte 0 in the same attempt.
+  5. A hash mismatch at install marks the patch Bad.
+  A fresh start deletes any old file before its request. The file is synced before `Downloaded` is recorded. An interrupted download resumes on the next download attempt.
+- Every step that changes the disk during download or install calls `crash_point` (`library/src/crash_point.rs`) right after it; the `crash_point_tests` kill an update at each one in turn (and the launch after it, and restarted downloads) and check the next launch installs. A new disk step needs the call.
 - `HEAD` on the CDN returns `405`; probe it by hand with `curl -sS -D - -o /dev/null <url>`.
 
 ## HTTP

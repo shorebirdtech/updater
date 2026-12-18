@@ -69,7 +69,8 @@ fn is_true(v: &bool) -> bool {
 pub enum PatchState {
     /// Compressed bytes are partially on disk. The current bytes-on-disk
     /// count is read from the `download` file at resume time — the state
-    /// itself just records "we're mid-download for this url+hash."
+    /// records "we're mid-download for this url+hash", plus what the
+    /// server said about the object once its response headers arrived.
     ///
     /// `hash`/`signature` here are *comparators*, not trusted values.
     /// `decide_start` checks them against the server's freshly-delivered
@@ -80,6 +81,18 @@ pub enum PatchState {
         url: String,
         hash: String,
         signature: Option<String>,
+        /// The object's full size, from `Content-Length` (200) or
+        /// `Content-Range` (206), recorded when the response headers
+        /// arrive. A file on disk of exactly this size is complete, however
+        /// the attempt that wrote it ended. `None` before any response, or
+        /// in state written by updaters before this field existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_size: Option<u64>,
+        /// Sent back as `If-Range` when resuming, so a changed object comes
+        /// back whole instead of as a mismatched range: the response's strong
+        /// `ETag`, else its `Last-Modified`. Never a weak `ETag`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        validator: Option<String>,
     },
     /// Compressed bytes are fully on disk and the size matches what we
     /// recorded after the download completed. Bytes are untrusted until
@@ -439,8 +452,12 @@ pub enum DownloadAction {
     Fresh,
     /// Partial bytes from a matching prior attempt are on disk. The
     /// caller resumes from `offset` (the existing partial file size)
-    /// and issues a GET with `Range: bytes={offset}-`.
-    Resume { offset: u64 },
+    /// and issues a GET with `Range: bytes={offset}-`, plus `If-Range`
+    /// when the object's `validator` is known.
+    Resume {
+        offset: u64,
+        validator: Option<String>,
+    },
     /// Bytes for this exact url+hash are fully on disk. Skip the network
     /// request entirely and proceed to install.
     Complete,
@@ -493,10 +510,25 @@ impl PatchLifecycle {
                 url: prior_url,
                 hash: prior_hash,
                 signature: prior_sig,
+                expected_size,
+                validator,
             }) if same_offer(&prior_url, &prior_hash, prior_sig.as_deref()) => {
-                match std::fs::metadata(&download_path) {
-                    Ok(meta) => DownloadAction::Resume { offset: meta.len() },
-                    Err(_) => DownloadAction::Fresh,
+                let on_disk = match std::fs::metadata(&download_path) {
+                    Ok(meta) => meta.len(),
+                    Err(_) => return DownloadAction::Fresh,
+                };
+                match expected_size {
+                    // Every byte is on disk; the attempt that wrote them
+                    // ended before recording it (the process was killed,
+                    // the state write failed, or the transport reported an
+                    // error after the last byte). Install's hash check
+                    // judges the bytes.
+                    Some(size) if on_disk == size => DownloadAction::Complete,
+                    _ if on_disk == 0 => DownloadAction::Fresh,
+                    _ => DownloadAction::Resume {
+                        offset: on_disk,
+                        validator,
+                    },
                 }
             }
             Some(PatchState::Downloading { .. }) => DownloadAction::Fresh,
@@ -575,6 +607,40 @@ impl PatchLifecycle {
                 url: url.to_string(),
                 hash: hash.to_string(),
                 signature: signature.map(String::from),
+                expected_size: None,
+                validator: None,
+            },
+        )
+    }
+
+    /// Records what the server said about patch `n`'s object once its
+    /// response headers arrive: its full size and its `If-Range` validator. Persisted
+    /// before any body byte is written, so a file that reaches
+    /// `expected_size` is known complete even if the process dies before
+    /// [`Self::record_download_complete`].
+    pub fn record_download_response(
+        &self,
+        n: usize,
+        expected_size: Option<u64>,
+        validator: Option<&str>,
+    ) -> Result<()> {
+        let Some(PatchState::Downloading {
+            url,
+            hash,
+            signature,
+            ..
+        }) = self.read_state(n)
+        else {
+            bail!("record_download_response called on patch {n} not in Downloading");
+        };
+        self.write_state(
+            n,
+            &PatchState::Downloading {
+                url,
+                hash,
+                signature,
+                expected_size,
+                validator: validator.map(String::from),
             },
         )
     }
@@ -1114,6 +1180,7 @@ impl PatchLifecycle {
             if let Err(e) = std::fs::remove_file(&download) {
                 shorebird_error!("Failed to remove download file for patch {}: {:?}", n, e);
             }
+            crate::crash_point::crash_point("installed patch's download removed");
         }
         Ok(())
     }
@@ -1243,6 +1310,8 @@ mod tests {
                     url: "u".into(),
                     hash: "h".into(),
                     signature: Some("s".into()),
+                    expected_size: None,
+                    validator: None,
                 },
             )
             .unwrap();
@@ -1470,6 +1539,8 @@ mod tests {
                     url: "https://example/p".into(),
                     hash: "h".into(),
                     signature: None,
+                    expected_size: None,
+                    validator: None,
                 },
             )
             .unwrap();
@@ -1478,7 +1549,132 @@ mod tests {
         std::fs::write(&dl, vec![0u8; 250]).unwrap();
         assert_eq!(
             lifecycle.decide_start(1, "https://example/p", "h", None),
-            DownloadAction::Resume { offset: 250 }
+            DownloadAction::Resume {
+                offset: 250,
+                validator: None
+            }
+        );
+    }
+
+    fn downloading(expected_size: Option<u64>, validator: Option<&str>) -> PatchState {
+        PatchState::Downloading {
+            url: "https://example/p".into(),
+            hash: "h".into(),
+            signature: None,
+            expected_size,
+            validator: validator.map(String::from),
+        }
+    }
+
+    fn write_download(lifecycle: &PatchLifecycle, len: usize) {
+        let dl = lifecycle.download_artifact_path(1);
+        std::fs::create_dir_all(dl.parent().unwrap()).unwrap();
+        std::fs::write(&dl, vec![0u8; len]).unwrap();
+    }
+
+    #[test]
+    fn decide_start_downloading_by_size_on_disk() {
+        // (recorded size, bytes on disk) -> action
+        let cases = [
+            (Some(250), 250, DownloadAction::Complete),
+            // Longer than the object: the server answers 416 (rule 4).
+            (
+                Some(250),
+                300,
+                DownloadAction::Resume {
+                    offset: 300,
+                    validator: Some("\"e\"".into()),
+                },
+            ),
+            (Some(250), 0, DownloadAction::Fresh),
+            (
+                Some(250),
+                100,
+                DownloadAction::Resume {
+                    offset: 100,
+                    validator: Some("\"e\"".into()),
+                },
+            ),
+            (
+                None,
+                250,
+                DownloadAction::Resume {
+                    offset: 250,
+                    validator: Some("\"e\"".into()),
+                },
+            ),
+        ];
+        for (expected_size, on_disk, action) in cases {
+            let (_tmp, lifecycle) = fixture();
+            lifecycle
+                .write_state(1, &downloading(expected_size, Some("\"e\"")))
+                .unwrap();
+            write_download(&lifecycle, on_disk);
+            assert_eq!(
+                lifecycle.decide_start(1, "https://example/p", "h", None),
+                action,
+                "{expected_size:?} {on_disk}"
+            );
+        }
+    }
+
+    #[test]
+    fn record_download_response_keeps_the_offer() {
+        let (_tmp, lifecycle) = fixture();
+        lifecycle
+            .record_download_started(1, "https://example/p", "h", None)
+            .unwrap();
+        lifecycle
+            .record_download_response(1, Some(250), Some("\"e\""))
+            .unwrap();
+        assert_eq!(
+            lifecycle.read_state(1),
+            Some(downloading(Some(250), Some("\"e\"")))
+        );
+    }
+
+    #[test]
+    fn downloading_state_without_new_fields_still_reads() {
+        let (_tmp, lifecycle) = fixture();
+        let path = lifecycle.state_path(1);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"kind":"Downloading","url":"https://example/p","hash":"h","signature":null}"#,
+        )
+        .unwrap();
+        assert_eq!(lifecycle.read_state(1), Some(downloading(None, None)));
+    }
+
+    // Way in #5: two processes. A has every byte on disk and is about to
+    // record `Downloaded` when B checks. Before, B resumed past the end (or
+    // overwrote A's `Downloaded` with `Downloading`), leaving a whole file
+    // that sent 416 forever. Now B sees the download is complete, and any
+    // interleaving of A's and B's writes leaves a state that completes.
+    #[test]
+    fn second_process_sees_a_whole_download_as_complete() {
+        let (_tmp, lifecycle) = fixture();
+        lifecycle
+            .record_download_started(1, "https://example/p", "h", None)
+            .unwrap();
+        lifecycle
+            .record_download_response(1, Some(250), None)
+            .unwrap();
+        write_download(&lifecycle, 250);
+        // B decides while A hasn't recorded completion yet.
+        assert_eq!(
+            lifecycle.decide_start(1, "https://example/p", "h", None),
+            DownloadAction::Complete
+        );
+        // A records `Downloaded`, then a slow B (an older decision) writes
+        // its response record over it: it refuses, as the state moved on.
+        lifecycle.record_download_complete(1, 250).unwrap();
+        assert!(lifecycle
+            .record_download_response(1, Some(250), None)
+            .is_err());
+        assert_eq!(
+            lifecycle.decide_start(1, "https://example/p", "h", None),
+            DownloadAction::Complete
         );
     }
 
@@ -1494,6 +1690,8 @@ mod tests {
                     url: "https://example/p".into(),
                     hash: "h".into(),
                     signature: None,
+                    expected_size: None,
+                    validator: None,
                 },
             )
             .unwrap();
@@ -1513,6 +1711,8 @@ mod tests {
                     url: "https://old.example/p".into(),
                     hash: "h".into(),
                     signature: None,
+                    expected_size: None,
+                    validator: None,
                 },
             )
             .unwrap();
@@ -1730,6 +1930,8 @@ mod tests {
                 url: "u".into(),
                 hash: "h".into(),
                 signature: Some("s".into()),
+                expected_size: None,
+                validator: None,
             }
         );
     }
@@ -2088,6 +2290,8 @@ mod tests {
                     url: "u".into(),
                     hash: "h".into(),
                     signature: None,
+                    expected_size: None,
+                    validator: None,
                 },
             )
             .unwrap();
@@ -2376,6 +2580,8 @@ mod tests {
                     url: "u".into(),
                     hash: "h".into(),
                     signature: None,
+                    expected_size: None,
+                    validator: None,
                 },
             )
             .unwrap();

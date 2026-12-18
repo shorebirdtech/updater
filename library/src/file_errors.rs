@@ -11,7 +11,6 @@ pub enum FileOperation {
     CreateFile,
     WriteFile,
     ReadFile,
-    #[allow(dead_code)] // Included for completeness; not yet used outside tests.
     DeleteFile,
     #[allow(dead_code)] // Included for completeness; not yet used outside tests.
     DeleteDir,

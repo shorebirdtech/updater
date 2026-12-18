@@ -322,7 +322,12 @@ fn write_response(stream: &mut TcpStream, response: &Value) -> std::io::Result<(
             headers.push((name.clone(), value.as_str().unwrap_or_default().to_string()));
         }
     }
-    headers.push(("Content-Length".into(), body.len().to_string()));
+    let unterminated_chunked = response["chunked_without_end"].as_bool() == Some(true);
+    if unterminated_chunked {
+        headers.push(("Transfer-Encoding".into(), "chunked".into()));
+    } else {
+        headers.push(("Content-Length".into(), body.len().to_string()));
+    }
     headers.push(("Connection".into(), "close".into()));
     let mut head = format!("HTTP/1.1 {status} {}\r\n", reason_phrase(status));
     for (name, value) in headers {
@@ -330,6 +335,16 @@ fn write_response(stream: &mut TcpStream, response: &Value) -> std::io::Result<(
     }
     head.push_str("\r\n");
     stream.write_all(head.as_bytes())?;
+    if unterminated_chunked {
+        // Every body byte in one chunk, then close before the final empty
+        // chunk: the client has the whole body, then a transport error.
+        if !body.is_empty() {
+            stream.write_all(format!("{:x}\r\n", body.len()).as_bytes())?;
+            stream.write_all(&body)?;
+            stream.write_all(b"\r\n")?;
+        }
+        return stream.flush();
+    }
     let send = response["close_after_bytes"]
         .as_u64()
         .map_or(body.len(), |n| (n as usize).min(body.len()));
@@ -1019,6 +1034,7 @@ fn validate_case(case: &Value) -> Vec<String> {
                     "body",
                     "headers",
                     "close_after_bytes",
+                    "chunked_without_end",
                     "drop_connection",
                     "hold",
                 ],

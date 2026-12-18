@@ -72,7 +72,8 @@
             "kind": "Downloading",
             "url": "{{server}}/patches/1.bin",
             "hash": "3dcb171d162d03aa5a957400955a5720d767dda94deaae87b90dafed594e7285",
-            "signature": null
+            "signature": null,
+            "expected_size": 63
           }
         },
         "cache/downloads/1": {

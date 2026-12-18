@@ -233,6 +233,7 @@ the case (and is answered 500).
     "body": <file spec>,
     "headers": {"Content-Range": "bytes 20-62/63"},
     "close_after_bytes": 20,
+    "chunked_without_end": false,
     "drop_connection": false,
     "hold": true
   }
@@ -246,11 +247,15 @@ the body parsed as JSON.
 
 Response: the body is `json` (sent with `Content-Type: application/json`),
 `text`, or the bytes of a `body` file spec, else empty. `Content-Length` is
-always the full body length (a case may not set it). Extra `headers` are
+always the full body length (a case may not set it), except with
+`chunked_without_end`. Extra `headers` are
 added.
 The connection is always closed after the response. `close_after_bytes` sends
 the headers for the full body but only the first N body bytes, then closes (an
-interrupted download). `drop_connection` closes without sending anything.
+interrupted download). `chunked_without_end` sends the body with
+`Transfer-Encoding: chunked` instead of `Content-Length`, every byte of it,
+then closes before the final empty chunk (the whole body arrives, then the
+transport fails). `drop_connection` closes without sending anything.
 `hold` answers only once an `await` step releases it (see
 [Overlapping calls](#overlapping-calls)).
 
