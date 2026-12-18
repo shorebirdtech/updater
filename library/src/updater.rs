@@ -1514,6 +1514,8 @@ fn inflate_and_check(
         mark_patch_bad(patch_number, BadReason::InvalidPatchBytes);
         return Err(e);
     }
+    #[cfg(test)]
+    tests_install_race::between_inflate_and_check();
 
     if let Err(e) = check_hash(output_path, hash).with_context(|| {
         format!(
@@ -1529,6 +1531,29 @@ fn inflate_and_check(
         return Err(e);
     }
     Ok(())
+}
+
+/// Lets a test run another process's step at an exact point of install.
+#[cfg(test)]
+pub(crate) mod tests_install_race {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static BETWEEN_INFLATE_AND_CHECK: RefCell<Option<Box<dyn FnMut()>>> =
+            const { RefCell::new(None) };
+    }
+
+    pub fn set_between_inflate_and_check(step: Option<Box<dyn FnMut()>>) {
+        BETWEEN_INFLATE_AND_CHECK.with(|s| *s.borrow_mut() = step);
+    }
+
+    pub(super) fn between_inflate_and_check() {
+        BETWEEN_INFLATE_AND_CHECK.with(|s| {
+            if let Some(step) = s.borrow_mut().as_mut() {
+                step();
+            }
+        });
+    }
 }
 
 fn finalize_installed_patch(
@@ -6267,31 +6292,24 @@ mod resume_edge_case_tests {
     #[serial]
     #[test]
     fn install_is_not_corrupted_by_another_process_writing_the_artifact() -> Result<()> {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::Arc;
-        for _ in 0..20 {
-            let tmp_dir = TempDir::new().unwrap();
-            let (config, download, installed) = downloaded_patch_1(&tmp_dir)?;
-            let stop = Arc::new(AtomicBool::new(false));
-            let other = {
-                let stop = stop.clone();
-                let installed = installed.clone();
-                std::thread::spawn(move || {
-                    while !stop.load(Ordering::Relaxed) {
-                        // The other process's inflate: create, then write.
-                        let _ = fs::write(&installed, b"partial output of another inflate");
-                    }
-                })
-            };
-            let result = super::install_downloaded_patch(&config, 1, PATCH_HASH, &download, None);
-            stop.store(true, Ordering::Relaxed);
-            other.join().unwrap();
-            assert_eq!(result?, crate::UpdateStatus::UpdateInstalled);
-            assert!(matches!(
-                patch_1_state(&tmp_dir),
-                crate::cache::lifecycle::PatchState::Installed { .. }
-            ));
-        }
+        let tmp_dir = TempDir::new().unwrap();
+        let (config, download, installed) = downloaded_patch_1(&tmp_dir)?;
+        // Right after this process inflates, the other process's inflate
+        // creates and writes `dlc.vmcode`.
+        super::tests_install_race::set_between_inflate_and_check(Some(Box::new(move || {
+            fs::write(&installed, b"partial output of another inflate").unwrap();
+        })));
+        let result = super::install_downloaded_patch(&config, 1, PATCH_HASH, &download, None);
+        super::tests_install_race::set_between_inflate_and_check(None);
+        assert_eq!(result?, crate::UpdateStatus::UpdateInstalled);
+        assert!(matches!(
+            patch_1_state(&tmp_dir),
+            crate::cache::lifecycle::PatchState::Installed { .. }
+        ));
+        assert_eq!(
+            crate::cache::hash_file(tmp_dir.path().join("patches/1/dlc.vmcode"))?,
+            PATCH_HASH
+        );
         Ok(())
     }
 
