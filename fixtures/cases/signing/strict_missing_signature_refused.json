@@ -118,7 +118,8 @@
         "app/libapp.so",
         "storage/patches/1/state.json",
         "storage/state.json",
-        "storage/state.lock"
+        "storage/state.lock",
+        "storage/update.lock"
       ]
     },
     {

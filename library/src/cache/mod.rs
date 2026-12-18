@@ -6,7 +6,7 @@ pub mod state_lock;
 pub mod updater_state;
 
 pub use signing::{check_patch_signature, hash_file};
-pub use state_lock::StateLock;
+pub use state_lock::{StateLock, UpdateLock};
 pub use updater_state::UpdaterState;
 
 /// The public interface for talking about patches to the Cache.

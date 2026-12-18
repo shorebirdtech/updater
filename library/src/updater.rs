@@ -10,7 +10,7 @@ use crate::file_errors::{FileOperation, IoResultExt};
 use anyhow::{Context, Result};
 
 use crate::cache::lifecycle::{self, BadReason, DownloadAction, SkipReason};
-use crate::cache::{PatchInfo, StateLock, UpdaterState};
+use crate::cache::{PatchInfo, StateLock, UpdateLock, UpdaterState};
 use crate::config::{set_config, with_config, UpdateConfig};
 use crate::events::{EventType, PatchEvent};
 use crate::logging::init_logging;
@@ -816,6 +816,14 @@ fn update_internal(_: &UpdaterLockState, channel: Option<&str>) -> anyhow::Resul
         config.channel = channel.to_string();
     }
 
+    // The updater lock excludes this process's other threads; this excludes
+    // the app's other processes, which share the same files. Held until the
+    // update ends.
+    let Some(_update_lock) = UpdateLock::try_acquire(&config.storage_dir) else {
+        shorebird_info!("Another process is updating this app; not updating here.");
+        anyhow::bail!(UpdateError::UpdateAlreadyInProgress);
+    };
+
     // A flush already running (one started at launch) covers the queue;
     // don't hold up the patch check behind its network request.
     if let Ok(flush) = EVENT_FLUSH_LOCK.try_lock() {
@@ -1220,13 +1228,6 @@ fn download_and_install_patch(
         verify_sig(config, patch.number, &m.hash, m.hash_signature.as_deref())?;
     }
 
-    // Another process (the updater lock is per process) may have installed
-    // this patch since this one decided to fetch it. Stop before touching
-    // its files or its state.
-    if already_installed(patch) {
-        return Ok(UpdateStatus::UpdateInstalled);
-    }
-
     shorebird_info!(
         "Downloading patch {} for app {} (version {})",
         patch.number,
@@ -1277,24 +1278,15 @@ fn download_and_install_patch(
             }
             crate::crash_point::crash_point("stale download removed");
             // Record `Downloading` *before* the network call so we can detect
-            // partial files on the next attempt and resume. Checked in the
-            // same state write, so another process's install that finished
-            // since the check above isn't overwritten.
-            let installed = with_mut_state(|state| {
-                if installed_under(state, patch) {
-                    return Ok(true);
-                }
+            // partial files on the next attempt and resume.
+            with_mut_state(|state| {
                 state.lifecycle_mut().record_download_started(
                     patch.number,
                     download_url,
                     hash,
                     patch.hash_signature.as_deref(),
-                )?;
-                Ok(false)
+                )
             })?;
-            if installed {
-                return Ok(UpdateStatus::UpdateInstalled);
-            }
             Some(None)
         }
     };
@@ -1346,36 +1338,12 @@ fn download_and_install_patch(
         })?;
     }
 
-    if already_installed(patch) {
-        return Ok(UpdateStatus::UpdateInstalled);
-    }
-    match install_downloaded_patch(
+    install_downloaded_patch(
         config,
         patch.number,
         hash,
         &download_path,
         patch.asset_manifest.as_ref(),
-    ) {
-        // Another process installed the patch while this one did; its
-        // install stands.
-        Err(_) if already_installed(patch) => Ok(UpdateStatus::UpdateInstalled),
-        result => result,
-    }
-}
-
-/// Whether `patch` is already `Installed` under the offer's signature.
-fn already_installed(patch: &crate::network::Patch) -> bool {
-    with_state(|state| Ok(installed_under(state, patch))).unwrap_or(false)
-}
-
-/// `Installed` records no hash, so the signature is what's compared: in the
-/// unsigned case another offer of the same patch number matches too. Only
-/// a race reaches this; `decide_start` reselects an `Installed` patch first.
-fn installed_under(state: &UpdaterState, patch: &crate::network::Patch) -> bool {
-    matches!(
-        state.lifecycle().read_state(patch.number),
-        Some(lifecycle::PatchState::Installed { signature, .. })
-            if signature == patch.hash_signature
     )
 }
 
@@ -1497,133 +1465,28 @@ fn install_downloaded_patch(
     let installed_path =
         lifecycle::installed_artifact_path(Path::new(&config.storage_dir), patch_number);
 
-    // Another process (the updater lock is per process) may be installing
-    // the same patch. Inflate into a file only this install writes, check
-    // that file, and only then move it into place: a concurrent writer of
-    // `dlc.vmcode` can't make this process see a hash mismatch and
-    // tombstone a good patch, and readers never see a half-written file.
-    let staging = staging_sibling(&installed_path, "tmp");
-    let result = inflate_and_check(config, patch_number, hash, download_path, &staging);
-    if result.is_err() {
-        let _ = fs::remove_file(&staging);
-    }
-    result?;
-    if let Err(e) = fs::rename(&staging, &installed_path) {
-        let _ = fs::remove_file(&staging);
-        return Err(e).with_file_context(FileOperation::RenameFile, &installed_path);
-    }
-    crate::crash_point::crash_point("installed patch renamed into place");
-    // Staging files of other installs of this patch: one killed mid-inflate,
-    // or one still running, whose rename now fails harmlessly.
-    remove_staging_siblings(&installed_path, "tmp");
-
-    let installed_size = std::fs::metadata(&installed_path)?.len();
-    if let Some(manifest_ref) = asset_manifest {
-        install_patch_assets(config, patch_number, manifest_ref, true)?;
-    }
-    finalize_installed_patch(config, patch_number, Some(installed_size))
-}
-
-/// A path beside `path` that only this call uses:
-/// `<name>.<pid>-<nonce>.<suffix>`.
-fn staging_sibling(path: &Path, suffix: &str) -> PathBuf {
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    path.with_file_name(format!(
-        "{name}.{}-{}.{suffix}",
-        std::process::id(),
-        uuid::Uuid::new_v4().simple()
-    ))
-}
-
-/// Removes every [`staging_sibling`] of `path` with `suffix`, file or
-/// directory, whose process has exited (one killed mid-install). A live
-/// process's staging is left alone: removing it would fail that install.
-/// Best effort.
-fn remove_staging_siblings(path: &Path, suffix: &str) {
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
-        return;
-    };
-    let prefix = format!("{}.", name.to_string_lossy());
-    let end = format!(".{suffix}");
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let entry_name = entry.file_name().to_string_lossy().into_owned();
-        if entry_name.starts_with(&prefix) && entry_name.ends_with(&end) {
-            let pid = entry_name[prefix.len()..]
-                .split('-')
-                .next()
-                .and_then(|p| p.parse::<u32>().ok());
-            if pid.is_some_and(process_may_be_running) {
-                continue;
-            }
-            let p = entry.path();
-            let _ = if p.is_dir() {
-                fs::remove_dir_all(&p)
-            } else {
-                fs::remove_file(&p)
-            };
-        }
-    }
-}
-
-/// Whether process `pid` may still be running. This process counts as
-/// running: its own staging belongs to an install still in progress.
-#[cfg(unix)]
-fn process_may_be_running(pid: u32) -> bool {
-    if pid == std::process::id() {
-        return true;
-    }
-    let Ok(pid) = libc::pid_t::try_from(pid) else {
-        return false;
-    };
-    // Signal 0 checks for the process without signalling it. EPERM means it
-    // exists under another user.
-    // SAFETY: kill with signal 0 has no effect on the target.
-    let alive = unsafe { libc::kill(pid, 0) } == 0;
-    alive || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
-/// Elsewhere (Windows) a file or directory another process has open can't
-/// be removed or renamed, so removing a live install's staging fails
-/// harmlessly; only this process's own staging is skipped.
-#[cfg(not(unix))]
-fn process_may_be_running(pid: u32) -> bool {
-    pid == std::process::id()
-}
-
-/// Inflates `download_path` into `output_path` and checks the result's hash,
-/// tombstoning the patch only when its bytes are bad.
-fn inflate_and_check(
-    config: &UpdateConfig,
-    patch_number: usize,
-    hash: &str,
-    download_path: &Path,
-    output_path: &Path,
-) -> anyhow::Result<()> {
     let patch_base_rs = patch_base(config)?;
-    let inflated = inflate(download_path, patch_base_rs, output_path);
+    let inflated = inflate(download_path, patch_base_rs, &installed_path);
     crate::crash_point::crash_point("patch inflated");
     if let Err(e) = inflated {
         // Only bytes that won't decompress are evidence against the patch:
-        // `inflate` tags those `CorruptPatch`. Any other failure is this
-        // device's (disk full, permissions, the download removed by another
-        // process that installed this patch first), so the patch isn't
-        // tombstoned and a later attempt tries again. The error is returned
-        // as-is, so its cause still classifies.
+        // those are tagged `CorruptPatch`. Any other failure is this device's
+        // (disk full, or the files removed by another process's launch
+        // cleanup or rollback, which don't take the update lock), so a later
+        // attempt tries again. The error is returned as-is, so its cause
+        // still classifies.
         if e.downcast_ref::<UpdateError>() == Some(&UpdateError::CorruptPatch) {
             mark_patch_bad(patch_number, BadReason::InvalidPatchBytes);
         }
         return Err(e);
     }
-    #[cfg(test)]
-    tests_install_race::between_inflate_and_check();
 
-    if let Err(e) = check_hash(output_path, hash).with_context(|| {
+    #[cfg(test)]
+    if let Some(step) = AFTER_INFLATE.with(|s| s.take()) {
+        step();
+    }
+
+    if let Err(e) = check_hash(&installed_path, hash).with_context(|| {
         format!(
             "This app reports version {}, but the binary is different from \
         the version {} that was submitted to Shorebird.",
@@ -1633,57 +1496,26 @@ fn inflate_and_check(
         // Hash mismatch — bytes decompressed but produced the wrong
         // result. Most often a customer build/release mismatch on their
         // side; deterministic on this device. A file that couldn't be read
-        // (another process's install removed it, say) is no evidence
-        // against the patch.
+        // is no evidence against the patch, as above.
         if !e.chain().any(|c| c.is::<std::io::Error>()) {
             mark_patch_bad(patch_number, BadReason::InstallHashMismatch);
         }
         return Err(e);
     }
-    Ok(())
+
+    let installed_size = std::fs::metadata(&installed_path)?.len();
+    if let Some(manifest_ref) = asset_manifest {
+        install_patch_assets(config, patch_number, manifest_ref, true)?;
+    }
+    finalize_installed_patch(config, patch_number, Some(installed_size))
 }
 
-/// Lets a test run another process's step at an exact point of install.
 #[cfg(test)]
-pub(crate) mod tests_install_race {
-    use std::cell::RefCell;
-
-    thread_local! {
-        static BETWEEN_INFLATE_AND_CHECK: RefCell<Option<Box<dyn FnMut()>>> =
-            const { RefCell::new(None) };
-    }
-
-    pub fn set_between_inflate_and_check(step: Option<Box<dyn FnMut()>>) {
-        BETWEEN_INFLATE_AND_CHECK.with(|s| *s.borrow_mut() = step);
-    }
-
-    thread_local! {
-        static BEFORE_ASSETS_SWAP: RefCell<Option<Box<dyn FnMut()>>> =
-            const { RefCell::new(None) };
-    }
-
-    pub fn set_before_assets_swap(step: Option<Box<dyn FnMut()>>) {
-        BEFORE_ASSETS_SWAP.with(|s| *s.borrow_mut() = step);
-    }
-
-    pub(super) fn before_assets_swap() {
-        // Taken out while it runs, so a step that installs again doesn't
-        // run itself.
-        let step = BEFORE_ASSETS_SWAP.with(|s| s.borrow_mut().take());
-        if let Some(mut step) = step {
-            step();
-            BEFORE_ASSETS_SWAP.with(|s| *s.borrow_mut() = Some(step));
-        }
-    }
-
-    pub(super) fn between_inflate_and_check() {
-        // Taken out while it runs, like `before_assets_swap`.
-        let step = BETWEEN_INFLATE_AND_CHECK.with(|s| s.borrow_mut().take());
-        if let Some(mut step) = step {
-            step();
-            BETWEEN_INFLATE_AND_CHECK.with(|s| *s.borrow_mut() = Some(step));
-        }
-    }
+thread_local! {
+    /// Runs once, after the next install on this thread inflates and before
+    /// it checks the hash: a test's stand-in for another process.
+    static AFTER_INFLATE: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 fn finalize_installed_patch(
@@ -1729,9 +1561,8 @@ fn install_patch_assets(
     has_code: bool,
 ) -> Result<()> {
     let final_dir = lifecycle::installed_assets_dir(&config.storage_dir, n);
-    // Only this install writes its staging directory, so another process
-    // installing the same patch can't delete or write into it.
-    let staging = staging_sibling(&final_dir, "staging");
+    let staging = final_dir.with_file_name("assets.staging");
+    let _ = fs::remove_dir_all(&staging);
     let res = (|| -> Result<()> {
         let path = manifest_path(&staging);
         download_verified(
@@ -1769,9 +1600,11 @@ fn install_patch_assets(
             }
             local.entry(entry.hash.clone()).or_default().push(dest);
         }
-        #[cfg(test)]
-        tests_install_race::before_assets_swap();
-        swap_in_assets(&staging, &final_dir, &manifest_ref.hash)
+        if final_dir.exists() {
+            fs::remove_dir_all(&final_dir)
+                .with_file_context(FileOperation::DeleteDir, &final_dir)?;
+        }
+        fs::rename(&staging, &final_dir).with_file_context(FileOperation::RenameFile, &final_dir)
     })();
     if let Err(ref err) = res {
         let _ = fs::remove_dir_all(&staging);
@@ -1780,52 +1613,6 @@ fn install_patch_assets(
         }
     }
     res
-}
-
-/// Moves `staging` to `final_dir`, replacing what is there. If another
-/// process put the same manifest there first, that install stands.
-fn swap_in_assets(staging: &Path, final_dir: &Path, manifest_hash: &str) -> Result<()> {
-    let installed_same =
-        || crate::cache::hash_file(manifest_path(final_dir)).is_ok_and(|h| h == manifest_hash);
-    let done = || {
-        remove_staging_siblings(final_dir, "staging");
-        remove_staging_siblings(final_dir, "old");
-        // The staging name before per-install staging.
-        let _ = fs::remove_dir_all(final_dir.with_file_name("assets.staging"));
-        Ok(())
-    };
-    // Another process already put these assets in place.
-    if installed_same() {
-        let _ = fs::remove_dir_all(staging);
-        return done();
-    }
-    // Each rename is atomic; between them `final_dir` is briefly absent.
-    let aside = staging_sibling(final_dir, "old");
-    match fs::rename(final_dir, &aside) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).with_file_context(FileOperation::RenameFile, final_dir),
-    }
-    crate::crash_point::crash_point("installed assets moved aside");
-    let renamed = fs::rename(staging, final_dir);
-    crate::crash_point::crash_point("staged assets renamed into place");
-    match renamed {
-        Ok(()) => {
-            let _ = fs::remove_dir_all(&aside);
-            done()
-        }
-        Err(e) => {
-            // Put back what was there. If another process's install of the
-            // same assets got there first (or was what was moved aside), it
-            // stands.
-            let _ = fs::remove_dir_all(staging);
-            let _ = fs::rename(&aside, final_dir);
-            if installed_same() {
-                return done();
-            }
-            Err(e).with_file_context(FileOperation::RenameFile, final_dir)
-        }
-    }
 }
 
 fn collect_local_asset_blobs(
@@ -6460,222 +6247,34 @@ mod resume_edge_case_tests {
         crate::cache::disk_io::read(&tmp_dir.path().join("patches/1/state.json")).unwrap()
     }
 
-    /// Two processes installing the same patch at once (the updater lock is
-    /// per process). Another process writing `dlc.vmcode` while this one
-    /// inflates and hash-checks it must not make this one see a hash
-    /// mismatch and tombstone a good patch, deleting the other's install.
+    /// The download or the inflated file going away mid-install (another
+    /// process's launch cleanup or rollback) is no evidence the patch is bad:
+    /// the install fails without tombstoning it.
     #[serial]
     #[test]
-    fn install_is_not_corrupted_by_another_process_writing_the_artifact() -> Result<()> {
+    fn install_whose_files_are_removed_does_not_tombstone() -> Result<()> {
+        use crate::cache::lifecycle::PatchState;
         let tmp_dir = TempDir::new().unwrap();
         let (config, download, installed) = downloaded_patch_1(&tmp_dir)?;
-        // Right after this process inflates, the other process's inflate
-        // creates and writes `dlc.vmcode`.
-        super::tests_install_race::set_between_inflate_and_check(Some(Box::new(move || {
-            fs::write(&installed, b"partial output of another inflate").unwrap();
-        })));
-        let result = super::install_downloaded_patch(&config, 1, PATCH_HASH, &download, None);
-        super::tests_install_race::set_between_inflate_and_check(None);
-        assert_eq!(result?, crate::UpdateStatus::UpdateInstalled);
+        super::AFTER_INFLATE.with(|s| {
+            s.set(Some(Box::new(move || fs::remove_file(installed).unwrap())));
+        });
+        let install = || super::install_downloaded_patch(&config, 1, PATCH_HASH, &download, None);
+        assert!(install().is_err());
         assert!(matches!(
             patch_1_state(&tmp_dir),
-            crate::cache::lifecycle::PatchState::Installed { .. }
+            PatchState::Downloaded { .. }
         ));
-        assert_eq!(
-            crate::cache::hash_file(tmp_dir.path().join("patches/1/dlc.vmcode"))?,
-            PATCH_HASH
-        );
-        Ok(())
-    }
 
-    /// Another process runs its whole install between this one's inflate
-    /// and hash check. Neither removes the other's staging nor tombstones
-    /// the patch.
-    #[serial]
-    #[test]
-    fn install_finished_by_another_process_mid_install_stands() -> Result<()> {
-        let tmp_dir = TempDir::new().unwrap();
-        let (config, download, installed) = downloaded_patch_1(&tmp_dir)?;
-        let other = {
-            let (config, download) = (config.clone(), download.clone());
-            move || {
-                super::install_downloaded_patch(&config, 1, PATCH_HASH, &download, None).unwrap();
-            }
-        };
-        setup_hooks_with_download(crate::network::UNEXPECTED_DOWNLOAD);
-        let patch = crate::Patch::code(1, "http://example.com/patch/1", PATCH_HASH);
-        super::tests_install_race::set_between_inflate_and_check(Some(Box::new(other)));
-        let result = super::download_and_install_patch(
-            &config,
-            &patch,
-            crate::cache::lifecycle::DownloadAction::Complete,
-        );
-        super::tests_install_race::set_between_inflate_and_check(None);
-        assert_eq!(result?, crate::UpdateStatus::UpdateInstalled);
+        fs::remove_file(&download)?;
+        assert!(install().is_err());
         assert!(matches!(
             patch_1_state(&tmp_dir),
-            crate::cache::lifecycle::PatchState::Installed { .. }
+            PatchState::Downloaded { .. }
         ));
-        assert_eq!(crate::cache::hash_file(&installed)?, PATCH_HASH);
-        Ok(())
-    }
 
-    /// A staging file of a live process is left alone; one whose process
-    /// has exited is removed.
-    #[cfg(unix)]
-    #[test]
-    fn only_dead_processes_staging_is_removed() -> Result<()> {
-        let tmp_dir = TempDir::new().unwrap();
-        let target = tmp_dir.path().join("dlc.vmcode");
-        let mine = super::staging_sibling(&target, "tmp");
-        fs::write(&mine, b"x")?;
-        let mut child = std::process::Command::new("true").spawn()?;
-        let dead_pid = child.id();
-        child.wait()?;
-        let dead = target.with_file_name(format!("dlc.vmcode.{dead_pid}-0.tmp"));
-        fs::write(&dead, b"x")?;
-        super::remove_staging_siblings(&target, "tmp");
-        assert!(mine.exists());
-        assert!(!dead.exists());
-        Ok(())
-    }
-
-    /// Two processes installing the same patch: the first finishes and
-    /// deletes the compressed download, then the second gets to inflate. The
-    /// second fails, but must not tombstone the patch the first installed.
-    #[serial]
-    #[test]
-    fn install_after_another_process_installed_keeps_its_install() -> Result<()> {
-        let tmp_dir = TempDir::new().unwrap();
-        let (config, download, installed) = downloaded_patch_1(&tmp_dir)?;
-        // The first process installs.
-        assert_eq!(
-            super::install_downloaded_patch(&config, 1, PATCH_HASH, &download, None)?,
-            crate::UpdateStatus::UpdateInstalled
-        );
-        assert!(!download.exists(), "install removes the download");
-        // The second, which decided `Complete` before that, now installs.
-        assert!(super::install_downloaded_patch(&config, 1, PATCH_HASH, &download, None).is_err());
-        assert!(matches!(
-            patch_1_state(&tmp_dir),
-            crate::cache::lifecycle::PatchState::Installed { .. }
-        ));
-        assert!(installed.exists(), "the first process's install stays");
-        Ok(())
-    }
-
-    /// An inflate that fails on an I/O error (here a download it can't
-    /// read; a full disk fails the same way) is no evidence the patch is
-    /// bad: it isn't tombstoned, and a later attempt installs it.
-    #[cfg(unix)]
-    #[serial]
-    #[test]
-    fn inflate_io_failure_does_not_tombstone() -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        let tmp_dir = TempDir::new().unwrap();
-        // Root reads the file whatever its mode.
-        if unsafe { libc::geteuid() } == 0 {
-            return Ok(());
-        }
-        let (config, download, _installed) = downloaded_patch_1(&tmp_dir)?;
-        fs::set_permissions(&download, fs::Permissions::from_mode(0o000))?;
-        let result = super::install_downloaded_patch(&config, 1, PATCH_HASH, &download, None);
-        fs::set_permissions(&download, fs::Permissions::from_mode(0o644))?;
-        assert!(result.is_err());
-        assert!(matches!(
-            patch_1_state(&tmp_dir),
-            crate::cache::lifecycle::PatchState::Downloaded { .. }
-        ));
-        assert_eq!(
-            super::install_downloaded_patch(&config, 1, PATCH_HASH, &download, None)?,
-            crate::UpdateStatus::UpdateInstalled
-        );
-        Ok(())
-    }
-
-    /// A process that decided to fetch a patch another process has since
-    /// installed stops with success before touching its files or state.
-    #[serial]
-    #[test]
-    fn already_installed_patch_is_left_alone() -> Result<()> {
-        let tmp_dir = TempDir::new().unwrap();
-        let (config, download, installed) = downloaded_patch_1(&tmp_dir)?;
-        assert_eq!(
-            super::install_downloaded_patch(&config, 1, PATCH_HASH, &download, None)?,
-            crate::UpdateStatus::UpdateInstalled
-        );
-        let before = fs::read(&installed)?;
-        setup_hooks_with_download(crate::network::UNEXPECTED_DOWNLOAD);
-        let patch = crate::Patch::code(1, "http://example.com/patch/1", PATCH_HASH);
-        assert_eq!(
-            super::download_and_install_patch(
-                &config,
-                &patch,
-                crate::cache::lifecycle::DownloadAction::Fresh
-            )?,
-            crate::UpdateStatus::UpdateInstalled
-        );
-        assert!(matches!(
-            patch_1_state(&tmp_dir),
-            crate::cache::lifecycle::PatchState::Installed { .. }
-        ));
-        assert_eq!(fs::read(&installed)?, before);
-        Ok(())
-    }
-
-    /// Two processes installing the same patch's assets: the other
-    /// finishes its install between this one staging its assets and moving
-    /// them into place. Both succeed, and no staging is left behind.
-    #[serial]
-    #[test]
-    fn concurrent_asset_installs_both_succeed() -> Result<()> {
-        use crate::network::{testing_set_network_hooks, DownloadResult};
-        const BLOB: &[u8] = b"hello, world!";
-        const BH: &str = "68e656b251e67e8358bef8483ab0d51c6619f3e7a1a9f0e75838d41ff368f728";
-        const M1: &str = r#"{"version":1,"assets":{"a/b.txt":{"hash":"68e656b251e67e8358bef8483ab0d51c6619f3e7a1a9f0e75838d41ff368f728","size":13}}}"#;
-        const M1H: &str = "e3a3c8971a5278a71f0050fc3ad6e2b10fae36145996ec89ec6450cbd4bec491";
-        let tmp_dir = TempDir::new().unwrap();
-        init_for_testing(&tmp_dir, None);
-        testing_set_network_hooks(
-            |_, _| unreachable!(),
-            |url, dest, _, _| {
-                let b: &[u8] = if url == "http://c/1/m" {
-                    M1.as_bytes()
-                } else if url == format!("http://c/1/b/{BH}") {
-                    BLOB
-                } else {
-                    anyhow::bail!("unexpected {url}")
-                };
-                fs::write(dest, b)?;
-                Ok(DownloadResult {
-                    total_bytes: b.len() as u64,
-                    content_length: Some(b.len() as u64),
-                })
-            },
-            |_, _| Ok(()),
-        );
-        let config = crate::config::with_config(|c| Ok(c.clone()))?;
-        let manifest = crate::network::PatchAssetManifestRef {
-            manifest_url: "http://c/1/m".into(),
-            blob_base_url: "http://c/1/b".into(),
-            hash: M1H.into(),
-            hash_signature: None,
-        };
-        let other = {
-            let (config, manifest) = (config.clone(), manifest.clone());
-            move || super::install_patch_assets(&config, 1, &manifest, true).unwrap()
-        };
-        super::tests_install_race::set_before_assets_swap(Some(Box::new(other)));
-        let result = super::install_patch_assets(&config, 1, &manifest, true);
-        super::tests_install_race::set_before_assets_swap(None);
-        result?;
-        let assets = tmp_dir.path().join("patches/1/assets");
-        assert_eq!(fs::read(assets.join("files/a/b.txt"))?, BLOB);
-        let left: Vec<_> = fs::read_dir(tmp_dir.path().join("patches/1"))?
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|n| n != "assets")
-            .collect();
-        assert!(left.is_empty(), "left behind: {left:?}");
+        fs::write(&download, PATCH_BYTES)?;
+        assert_eq!(install()?, crate::UpdateStatus::UpdateInstalled);
         Ok(())
     }
 
@@ -7774,10 +7373,10 @@ mod crash_point_tests {
             return;
         };
         let dir = Path::new(&dir);
-        crate::test_utils::write_fake_apk(
-            dir.join("base.apk").to_str().unwrap(),
-            "hello world".as_bytes(),
-        );
+        let apk = dir.join("base.apk");
+        if !apk.exists() {
+            crate::test_utils::write_fake_apk(apk.to_str().unwrap(), "hello world".as_bytes());
+        }
         crate::updater::tests::init_for_testing_at(dir, None, "");
         crate::network::testing_set_network_hooks(
             |_url, _request| {
@@ -7806,6 +7405,10 @@ mod crash_point_tests {
     }
 
     fn launch(dir: &Path, url: &str, crash_at: Option<usize>) -> Launch {
+        finish(start(dir, url, crash_at))
+    }
+
+    fn start(dir: &Path, url: &str, crash_at: Option<usize>) -> std::process::Child {
         let path = module_path!();
         let test = format!(
             "{}::crash_point_child",
@@ -7819,7 +7422,14 @@ mod crash_point_tests {
         if let Some(n) = crash_at {
             cmd.env(CRASH_AT_ENV, n.to_string());
         }
-        let out = cmd.output().unwrap();
+        cmd.stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    fn finish(child: std::process::Child) -> Launch {
+        let out = child.wait_with_output().unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
         let stdout = String::from_utf8_lossy(&out.stdout);
         let crashed_at = stderr
@@ -7855,17 +7465,66 @@ mod crash_point_tests {
             serde_json::from_slice(&std::fs::read(dir.join("patches/1/state.json")).unwrap())
                 .unwrap();
         assert_eq!(state["kind"], "Installed", "after {history}: state {state}");
-        let left: Vec<String> = std::fs::read_dir(dir.join("patches/1"))
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|n| n.starts_with("dlc.vmcode.") || n.starts_with("assets."))
-            .collect();
-        assert!(left.is_empty(), "after {history}: left behind {left:?}");
         assert_eq!(
             crate::cache::hash_file(dir.join("patches/1/dlc.vmcode")).unwrap(),
             PATCH_HASH,
             "after {history}: wrong installed bytes"
         );
+    }
+
+    /// While another process holds the update lock, an update does nothing:
+    /// no request, no change on disk. Once it's free, the next one installs.
+    #[test]
+    fn update_while_another_process_updates_does_nothing() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let url = start_server();
+        let held = crate::cache::UpdateLock::try_acquire(tmp.path()).unwrap();
+        let second = launch(tmp.path(), &url, None);
+        assert!(
+            second.result.contains("UPDATE_RESULT=Ok(UpdateInProgress)"),
+            "{}",
+            second.result
+        );
+        assert!(!tmp.path().join("patches/1").exists());
+        assert!(!tmp.path().join("downloads/1").exists());
+        drop(held);
+        assert_installed(
+            tmp.path(),
+            &launch(tmp.path(), &url, None),
+            "the lock freed",
+        );
+    }
+
+    /// Processes of one app updating at once: the patch ends up installed
+    /// and no process fails.
+    #[test]
+    fn processes_updating_at_once_install_the_patch() {
+        let url = start_server();
+        for trial in 0..10 {
+            let tmp = tempfile::TempDir::new().unwrap();
+            // Written once here, as an installed APK is.
+            crate::test_utils::write_fake_apk(
+                tmp.path().join("base.apk").to_str().unwrap(),
+                "hello world".as_bytes(),
+            );
+            let children: Vec<_> = (0..4).map(|_| start(tmp.path(), &url, None)).collect();
+            let mut installed = 0;
+            for launch in children.into_iter().map(finish) {
+                if launch.result.contains("UPDATE_RESULT=Ok(UpdateInstalled)") {
+                    installed += 1;
+                } else {
+                    assert!(
+                        launch.result.contains("UPDATE_RESULT=Ok(UpdateInProgress)")
+                            || launch.result.contains("UPDATE_RESULT=Ok(NoUpdate)"),
+                        "trial {trial}: {}\n{}",
+                        launch.result,
+                        launch.log
+                    );
+                }
+            }
+            assert_eq!(installed, 1, "trial {trial}");
+            assert_installed(tmp.path(), &launch(tmp.path(), &url, None), "the race");
+        }
     }
 
     fn copy_dir(from: &Path, to: &Path) {
