@@ -1220,6 +1220,13 @@ fn download_and_install_patch(
         verify_sig(config, patch.number, &m.hash, m.hash_signature.as_deref())?;
     }
 
+    // Another process (the updater lock is per process) may have installed
+    // this patch since this one decided to fetch it. Stop before touching
+    // its files or its state.
+    if already_installed(patch) {
+        return Ok(UpdateStatus::UpdateInstalled);
+    }
+
     shorebird_info!(
         "Downloading patch {} for app {} (version {})",
         patch.number,
@@ -1330,6 +1337,9 @@ fn download_and_install_patch(
         })?;
     }
 
+    if already_installed(patch) {
+        return Ok(UpdateStatus::UpdateInstalled);
+    }
     install_downloaded_patch(
         config,
         patch.number,
@@ -1337,6 +1347,18 @@ fn download_and_install_patch(
         &download_path,
         patch.asset_manifest.as_ref(),
     )
+}
+
+/// Whether `patch` is already `Installed` under the offer's signature.
+fn already_installed(patch: &crate::network::Patch) -> bool {
+    with_state(|state| {
+        Ok(matches!(
+            state.lifecycle().read_state(patch.number),
+            Some(lifecycle::PatchState::Installed { signature, .. })
+                if signature == patch.hash_signature
+        ))
+    })
+    .unwrap_or(false)
 }
 
 /// Makes an already-installed patch the next-boot patch again, without
@@ -1458,18 +1480,11 @@ fn install_downloaded_patch(
         lifecycle::installed_artifact_path(Path::new(&config.storage_dir), patch_number);
 
     // Another process (the updater lock is per process) may be installing
-    // the same patch. Inflate into a file only this process writes, check
+    // the same patch. Inflate into a file only this install writes, check
     // that file, and only then move it into place: a concurrent writer of
     // `dlc.vmcode` can't make this process see a hash mismatch and
     // tombstone a good patch, and readers never see a half-written file.
-    let staging = installed_path.with_file_name(format!(
-        "{}.{}.tmp",
-        installed_path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-        std::process::id()
-    ));
+    let staging = staging_sibling(&installed_path, "tmp");
     let result = inflate_and_check(config, patch_number, hash, download_path, &staging);
     if result.is_err() {
         let _ = fs::remove_file(&staging);
@@ -1480,12 +1495,53 @@ fn install_downloaded_patch(
         return Err(e).with_file_context(FileOperation::RenameFile, &installed_path);
     }
     crate::crash_point::crash_point("installed patch renamed into place");
+    // Staging files of other installs of this patch: one killed mid-inflate,
+    // or one still running, whose rename now fails harmlessly.
+    remove_staging_siblings(&installed_path, "tmp");
 
     let installed_size = std::fs::metadata(&installed_path)?.len();
     if let Some(manifest_ref) = asset_manifest {
         install_patch_assets(config, patch_number, manifest_ref, true)?;
     }
     finalize_installed_patch(config, patch_number, Some(installed_size))
+}
+
+/// A path beside `path` that only this call uses:
+/// `<name>.<pid>-<nonce>.<suffix>`.
+fn staging_sibling(path: &Path, suffix: &str) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    path.with_file_name(format!(
+        "{name}.{}-{}.{suffix}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ))
+}
+
+/// Removes every [`staging_sibling`] of `path` with `suffix`, file or
+/// directory. Best effort.
+fn remove_staging_siblings(path: &Path, suffix: &str) {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return;
+    };
+    let prefix = format!("{}.", name.to_string_lossy());
+    let end = format!(".{suffix}");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let entry_name = entry.file_name().to_string_lossy().into_owned();
+        if entry_name.starts_with(&prefix) && entry_name.ends_with(&end) {
+            let p = entry.path();
+            let _ = if p.is_dir() {
+                fs::remove_dir_all(&p)
+            } else {
+                fs::remove_file(&p)
+            };
+        }
+    }
 }
 
 /// Inflates `download_path` into `output_path` and checks the result's hash,
@@ -1501,17 +1557,15 @@ fn inflate_and_check(
     let inflated = inflate(download_path, patch_base_rs, output_path);
     crate::crash_point::crash_point("patch inflated");
     if let Err(e) = inflated {
-        // The compressed bytes are gone: another process installed this
-        // patch and removed them after this one decided to install. That
-        // says nothing about the patch; don't tombstone it.
-        if !download_path.exists() {
-            return Err(e).context("The downloaded patch was removed before install");
+        // Only bytes that won't decompress are evidence against the patch:
+        // `inflate` tags those `CorruptPatch`. Any other failure is this
+        // device's (disk full, permissions, the download removed by another
+        // process that installed this patch first), so the patch isn't
+        // tombstoned and a later attempt tries again. The error is returned
+        // as-is, so its cause still classifies.
+        if e.downcast_ref::<UpdateError>() == Some(&UpdateError::CorruptPatch) {
+            mark_patch_bad(patch_number, BadReason::InvalidPatchBytes);
         }
-        // Inflate failed — bytes won't decompress. Deterministically bad.
-        // The error is returned as-is (message-preserving): content problems are
-        // already tagged `CorruptPatch` inside `validate_compressed_patch`, and a
-        // disk-full/permission IO cause stays downcastable for classification.
-        mark_patch_bad(patch_number, BadReason::InvalidPatchBytes);
         return Err(e);
     }
     #[cfg(test)]
@@ -1545,6 +1599,25 @@ pub(crate) mod tests_install_race {
 
     pub fn set_between_inflate_and_check(step: Option<Box<dyn FnMut()>>) {
         BETWEEN_INFLATE_AND_CHECK.with(|s| *s.borrow_mut() = step);
+    }
+
+    thread_local! {
+        static BEFORE_ASSETS_SWAP: RefCell<Option<Box<dyn FnMut()>>> =
+            const { RefCell::new(None) };
+    }
+
+    pub fn set_before_assets_swap(step: Option<Box<dyn FnMut()>>) {
+        BEFORE_ASSETS_SWAP.with(|s| *s.borrow_mut() = step);
+    }
+
+    pub(super) fn before_assets_swap() {
+        // Taken out while it runs, so a step that installs again doesn't
+        // run itself.
+        let step = BEFORE_ASSETS_SWAP.with(|s| s.borrow_mut().take());
+        if let Some(mut step) = step {
+            step();
+            BEFORE_ASSETS_SWAP.with(|s| *s.borrow_mut() = Some(step));
+        }
     }
 
     pub(super) fn between_inflate_and_check() {
@@ -1599,8 +1672,9 @@ fn install_patch_assets(
     has_code: bool,
 ) -> Result<()> {
     let final_dir = lifecycle::installed_assets_dir(&config.storage_dir, n);
-    let staging = final_dir.with_file_name("assets.staging");
-    let _ = fs::remove_dir_all(&staging);
+    // Only this install writes its staging directory, so another process
+    // installing the same patch can't delete or write into it.
+    let staging = staging_sibling(&final_dir, "staging");
     let res = (|| -> Result<()> {
         let path = manifest_path(&staging);
         download_verified(
@@ -1638,11 +1712,9 @@ fn install_patch_assets(
             }
             local.entry(entry.hash.clone()).or_default().push(dest);
         }
-        if final_dir.exists() {
-            fs::remove_dir_all(&final_dir)
-                .with_file_context(FileOperation::DeleteDir, &final_dir)?;
-        }
-        fs::rename(&staging, &final_dir).with_file_context(FileOperation::RenameFile, &final_dir)
+        #[cfg(test)]
+        tests_install_race::before_assets_swap();
+        swap_in_assets(&staging, &final_dir, &manifest_ref.hash)
     })();
     if let Err(ref err) = res {
         let _ = fs::remove_dir_all(&staging);
@@ -1651,6 +1723,52 @@ fn install_patch_assets(
         }
     }
     res
+}
+
+/// Moves `staging` to `final_dir`, replacing what is there. If another
+/// process put the same manifest there first, that install stands.
+fn swap_in_assets(staging: &Path, final_dir: &Path, manifest_hash: &str) -> Result<()> {
+    let installed_same =
+        || crate::cache::hash_file(manifest_path(final_dir)).is_ok_and(|h| h == manifest_hash);
+    let done = || {
+        remove_staging_siblings(final_dir, "staging");
+        remove_staging_siblings(final_dir, "old");
+        // The staging name before per-install staging.
+        let _ = fs::remove_dir_all(final_dir.with_file_name("assets.staging"));
+        Ok(())
+    };
+    // Another process already put these assets in place.
+    if installed_same() {
+        let _ = fs::remove_dir_all(staging);
+        return done();
+    }
+    // Each rename is atomic; between them `final_dir` is briefly absent.
+    let aside = staging_sibling(final_dir, "old");
+    match fs::rename(final_dir, &aside) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_file_context(FileOperation::RenameFile, final_dir),
+    }
+    crate::crash_point::crash_point("installed assets moved aside");
+    let renamed = fs::rename(staging, final_dir);
+    crate::crash_point::crash_point("staged assets renamed into place");
+    match renamed {
+        Ok(()) => {
+            let _ = fs::remove_dir_all(&aside);
+            done()
+        }
+        Err(e) => {
+            // Put back what was there. If another process's install of the
+            // same assets got there first (or was what was moved aside), it
+            // stands.
+            let _ = fs::remove_dir_all(staging);
+            let _ = fs::rename(&aside, final_dir);
+            if installed_same() {
+                return done();
+            }
+            Err(e).with_file_context(FileOperation::RenameFile, final_dir)
+        }
+    }
 }
 
 fn collect_local_asset_blobs(
@@ -6337,6 +6455,117 @@ mod resume_edge_case_tests {
         Ok(())
     }
 
+    /// An inflate that fails on an I/O error (here a download it can't
+    /// read; a full disk fails the same way) is no evidence the patch is
+    /// bad: it isn't tombstoned, and a later attempt installs it.
+    #[cfg(unix)]
+    #[serial]
+    #[test]
+    fn inflate_io_failure_does_not_tombstone() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp_dir = TempDir::new().unwrap();
+        let (config, download, _installed) = downloaded_patch_1(&tmp_dir)?;
+        fs::set_permissions(&download, fs::Permissions::from_mode(0o000))?;
+        let result = super::install_downloaded_patch(&config, 1, PATCH_HASH, &download, None);
+        fs::set_permissions(&download, fs::Permissions::from_mode(0o644))?;
+        assert!(result.is_err());
+        assert!(matches!(
+            patch_1_state(&tmp_dir),
+            crate::cache::lifecycle::PatchState::Downloaded { .. }
+        ));
+        assert_eq!(
+            super::install_downloaded_patch(&config, 1, PATCH_HASH, &download, None)?,
+            crate::UpdateStatus::UpdateInstalled
+        );
+        Ok(())
+    }
+
+    /// A process that decided to fetch a patch another process has since
+    /// installed stops with success before touching its files or state.
+    #[serial]
+    #[test]
+    fn already_installed_patch_is_left_alone() -> Result<()> {
+        let tmp_dir = TempDir::new().unwrap();
+        let (config, download, installed) = downloaded_patch_1(&tmp_dir)?;
+        assert_eq!(
+            super::install_downloaded_patch(&config, 1, PATCH_HASH, &download, None)?,
+            crate::UpdateStatus::UpdateInstalled
+        );
+        let before = fs::read(&installed)?;
+        setup_hooks_with_download(crate::network::UNEXPECTED_DOWNLOAD);
+        let patch = crate::Patch::code(1, "http://example.com/patch/1", PATCH_HASH);
+        assert_eq!(
+            super::download_and_install_patch(
+                &config,
+                &patch,
+                crate::cache::lifecycle::DownloadAction::Fresh
+            )?,
+            crate::UpdateStatus::UpdateInstalled
+        );
+        assert!(matches!(
+            patch_1_state(&tmp_dir),
+            crate::cache::lifecycle::PatchState::Installed { .. }
+        ));
+        assert_eq!(fs::read(&installed)?, before);
+        Ok(())
+    }
+
+    /// Two processes installing the same patch's assets: the other
+    /// finishes its install between this one staging its assets and moving
+    /// them into place. Both succeed, and no staging is left behind.
+    #[serial]
+    #[test]
+    fn concurrent_asset_installs_both_succeed() -> Result<()> {
+        use crate::network::{testing_set_network_hooks, DownloadResult};
+        const BLOB: &[u8] = b"hello, world!";
+        const BH: &str = "68e656b251e67e8358bef8483ab0d51c6619f3e7a1a9f0e75838d41ff368f728";
+        const M1: &str = r#"{"version":1,"assets":{"a/b.txt":{"hash":"68e656b251e67e8358bef8483ab0d51c6619f3e7a1a9f0e75838d41ff368f728","size":13}}}"#;
+        const M1H: &str = "e3a3c8971a5278a71f0050fc3ad6e2b10fae36145996ec89ec6450cbd4bec491";
+        let tmp_dir = TempDir::new().unwrap();
+        init_for_testing(&tmp_dir, None);
+        testing_set_network_hooks(
+            |_, _| unreachable!(),
+            |url, dest, _, _| {
+                let b: &[u8] = if url == "http://c/1/m" {
+                    M1.as_bytes()
+                } else if url == format!("http://c/1/b/{BH}") {
+                    BLOB
+                } else {
+                    anyhow::bail!("unexpected {url}")
+                };
+                fs::write(dest, b)?;
+                Ok(DownloadResult {
+                    total_bytes: b.len() as u64,
+                    content_length: Some(b.len() as u64),
+                })
+            },
+            |_, _| Ok(()),
+        );
+        let config = crate::config::with_config(|c| Ok(c.clone()))?;
+        let manifest = crate::network::PatchAssetManifestRef {
+            manifest_url: "http://c/1/m".into(),
+            blob_base_url: "http://c/1/b".into(),
+            hash: M1H.into(),
+            hash_signature: None,
+        };
+        let other = {
+            let (config, manifest) = (config.clone(), manifest.clone());
+            move || super::install_patch_assets(&config, 1, &manifest, true).unwrap()
+        };
+        super::tests_install_race::set_before_assets_swap(Some(Box::new(other)));
+        let result = super::install_patch_assets(&config, 1, &manifest, true);
+        super::tests_install_race::set_before_assets_swap(None);
+        result?;
+        let assets = tmp_dir.path().join("patches/1/assets");
+        assert_eq!(fs::read(assets.join("files/a/b.txt"))?, BLOB);
+        let left: Vec<_> = fs::read_dir(tmp_dir.path().join("patches/1"))?
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n != "assets")
+            .collect();
+        assert!(left.is_empty(), "left behind: {left:?}");
+        Ok(())
+    }
+
     /// Covers two scenarios that look identical on disk but used to manifest
     /// as the customer-reported 416 loop:
     ///
@@ -7513,6 +7742,12 @@ mod crash_point_tests {
             serde_json::from_slice(&std::fs::read(dir.join("patches/1/state.json")).unwrap())
                 .unwrap();
         assert_eq!(state["kind"], "Installed", "after {history}: state {state}");
+        let left: Vec<String> = std::fs::read_dir(dir.join("patches/1"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("dlc.vmcode.") || n.starts_with("assets."))
+            .collect();
+        assert!(left.is_empty(), "after {history}: left behind {left:?}");
         assert_eq!(
             crate::cache::hash_file(dir.join("patches/1/dlc.vmcode")).unwrap(),
             PATCH_HASH,
