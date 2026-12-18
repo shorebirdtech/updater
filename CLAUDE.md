@@ -36,7 +36,6 @@ The Dart package and the Rust library in the engine ship independently, in eithe
   4. A `416` means the updater's state is out of step with the server, whatever its `Content-Range` says: delete the file and download from byte 0 in the same attempt.
   5. A hash mismatch at install marks the patch Bad.
   A fresh start deletes any old file before its request. The file is synced before `Downloaded` is recorded. An interrupted download resumes on the next download attempt.
-- The updater stays simple and trusts our servers: it recovers from network, process and device failures, but doesn't defend against our CDN serving wrong bytes with a success status; those fail the hash check and the patch is marked Bad. No retry limits or give-up counters.
 - Every step that changes the disk during download or install calls `crash_point` (`library/src/crash_point.rs`) right after it; the `crash_point_tests` kill an update at each one in turn (and the launch after it, and restarted downloads) and check the next launch installs. A new disk step needs the call.
 - `HEAD` on the CDN returns `405`; probe it by hand with `curl -sS -D - -o /dev/null <url>`.
 
