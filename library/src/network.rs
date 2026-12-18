@@ -159,6 +159,7 @@ pub(crate) fn download_to_path_with(
                     return Err(e).with_file_context(FileOperation::DeleteFile, dest);
                 }
             }
+            crate::crash_point::crash_point("unusable partial download removed");
             download_once(send, url, dest, None, on_response)
         }
         result => result,
@@ -517,6 +518,7 @@ impl ResponseHandler for DownloadHandler<'_> {
         } else {
             File::create(dest).with_file_context(FileOperation::CreateFile, dest)?
         });
+        crate::crash_point::crash_point("download file opened");
         Ok(())
     }
 
@@ -526,8 +528,11 @@ impl ResponseHandler for DownloadHandler<'_> {
             .file
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("Body arrived before response headers"))?;
-        file.write_all(data)
-            .with_file_context(FileOperation::WriteFile, dest)?;
+        for piece in data.chunks(crate::crash_point::BODY_WRITE_SIZE) {
+            file.write_all(piece)
+                .with_file_context(FileOperation::WriteFile, dest)?;
+            crate::crash_point::crash_point("download body written");
+        }
         Ok(())
     }
 }

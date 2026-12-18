@@ -1179,6 +1179,7 @@ impl PatchLifecycle {
             if let Err(e) = std::fs::remove_file(&download) {
                 shorebird_error!("Failed to remove download file for patch {}: {:?}", n, e);
             }
+            crate::crash_point::crash_point("installed patch's download removed");
         }
         Ok(())
     }

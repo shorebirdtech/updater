@@ -41,6 +41,7 @@ where
     // or interleave into the same temp file.
     let temp_path = temp_sibling_path(path_as_ref);
     let file = File::create(&temp_path).with_file_context(FileOperation::CreateFile, &temp_path)?;
+    crate::crash_point::crash_point("state temp file created");
     if let Err(err) = serialize_and_flush(serializable, file)
         .and_then(|file| Ok(file.sync_all()?))
         .with_context(|| format!("failed to serialize to {temp_path:?}"))
@@ -49,8 +50,11 @@ where
         let _ = std::fs::remove_file(&temp_path);
         return Err(err);
     }
+    crate::crash_point::crash_point("state temp file written, not renamed");
     std::fs::rename(&temp_path, path_as_ref)
-        .with_file_context(FileOperation::RenameFile, &temp_path)
+        .with_file_context(FileOperation::RenameFile, &temp_path)?;
+    crate::crash_point::crash_point("state file renamed into place");
+    Ok(())
 }
 
 /// Serializes `value` as pretty JSON into `writer`, then explicitly unwraps

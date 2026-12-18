@@ -1239,6 +1239,7 @@ fn download_and_install_patch(
                     return Err(e).with_file_context(FileOperation::DeleteFile, &download_path);
                 }
             }
+            crate::crash_point::crash_point("stale download removed");
             // Record `Downloading` *before* the network call so we can detect
             // partial files on the next attempt and resume.
             with_mut_state(|state| {
@@ -1428,7 +1429,9 @@ fn install_downloaded_patch(
         lifecycle::installed_artifact_path(Path::new(&config.storage_dir), patch_number);
 
     let patch_base_rs = patch_base(config)?;
-    if let Err(e) = inflate(download_path, patch_base_rs, &installed_path) {
+    let inflated = inflate(download_path, patch_base_rs, &installed_path);
+    crate::crash_point::crash_point("patch inflated");
+    if let Err(e) = inflated {
         // Inflate failed — bytes won't decompress. Deterministically bad.
         // The error is returned as-is (message-preserving): content problems are
         // already tagged `CorruptPatch` inside `validate_compressed_patch`, and a
@@ -1810,6 +1813,7 @@ where
     );
     let output_file_w =
         fs::File::create(output_path).with_file_context(FileOperation::CreateFile, output_path)?;
+    crate::crash_point::crash_point("inflate output created");
 
     // Probe the base size by seeking to end, then reset. This also gives us
     // the first chance to discover problems with the base reader (e.g. an iOS
@@ -2360,20 +2364,21 @@ mod tests {
     /// Like [`init_for_testing`], with `extra_yaml` appended to the
     /// shorebird.yaml (e.g. `patch_public_key` / `patch_verification`).
     pub fn init_for_testing_with_yaml(tmp_dir: &TempDir, base_url: Option<&str>, extra_yaml: &str) {
+        init_for_testing_at(tmp_dir.path(), base_url, extra_yaml);
+    }
+
+    /// Like [`init_for_testing_with_yaml`], in a directory that outlives
+    /// this process (a crash test's child process).
+    pub fn init_for_testing_at(dir: &Path, base_url: Option<&str>, extra_yaml: &str) {
         testing_reset_config();
-        let cache_dir = tmp_dir.path().to_str().unwrap().to_string();
+        let cache_dir = dir.to_str().unwrap().to_string();
         let mut yaml = "app_id: 1234".to_string();
         if let Some(url) = base_url {
             yaml += &format!("\nbase_url: {}", url);
         }
         yaml += extra_yaml;
 
-        let libapp_path = tmp_dir
-            .path()
-            .join("lib/arch/libapp.so")
-            .to_str()
-            .unwrap()
-            .to_string();
+        let libapp_path = dir.join("lib/arch/libapp.so").to_str().unwrap().to_string();
 
         crate::init(
             crate::AppConfig {
@@ -5742,11 +5747,12 @@ mod resume_edge_case_tests {
     };
 
     // The known-good patch bytes: `string_patch "hello world" "hello tests"`.
-    const PATCH_BYTES: [u8; 31] = [
+    pub(super) const PATCH_BYTES: [u8; 31] = [
         40, 181, 47, 253, 0, 128, 177, 0, 0, 223, 177, 0, 0, 0, 16, 0, 0, 6, 0, 0, 0, 0, 0, 0, 5,
         116, 101, 115, 116, 115, 0,
     ];
-    const PATCH_HASH: &str = "bb8f1d041a5cdc259055afe9617136799543e0a7a86f86db82f8c1fadbd8cc45";
+    pub(super) const PATCH_HASH: &str =
+        "bb8f1d041a5cdc259055afe9617136799543e0a7a86f86db82f8c1fadbd8cc45";
 
     /// Helper: set up network hooks with a patch check returning patch 1,
     /// and a custom download function.
@@ -7042,5 +7048,181 @@ mod host_field_tests {
         set_offer(2, &code, M1H, r#","hash_signature":"other-sig""#);
         assert!(super::check_for_downloadable_update(None).unwrap());
         assert_eq!(err(), UpdateError::InvalidSignature);
+    }
+}
+
+/// A process killed at any step of an update must leave state the next
+/// launch recovers from: the patch installed with the right bytes, never a
+/// download stuck resuming past its end and never a good patch marked bad.
+///
+/// Each crash runs in a child process (this test binary, re-run on this one
+/// test) that aborts at crash point N, so nothing after that step runs, as
+/// with `kill -9`. Then another child launches on the same directories, and
+/// this process checks the result. N counts up from 1 until a child finishes
+/// without reaching N, so every crash point, including ones added later, is
+/// covered without a list to maintain.
+#[cfg(test)]
+mod crash_point_tests {
+    use super::resume_edge_case_tests::{PATCH_BYTES, PATCH_HASH};
+    use crate::crash_point::CRASH_AT_ENV;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::path::Path;
+
+    const DIR_ENV: &str = "SHOREBIRD_TEST_CRASH_DIR";
+    const URL_ENV: &str = "SHOREBIRD_TEST_CRASH_URL";
+    const ETAG: &str = "\"patch-1\"";
+
+    /// Serves PATCH_BYTES at any path, honoring Range and If-Range as a CDN
+    /// does.
+    fn serve(listener: TcpListener) {
+        for stream in listener.incoming().flatten() {
+            let _ = answer(stream);
+        }
+    }
+
+    fn answer(mut stream: TcpStream) -> std::io::Result<()> {
+        let mut reader = BufReader::new(stream.try_clone()?);
+        let (mut range, mut if_range) = (None, None);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 || line == "\r\n" {
+                break;
+            }
+            let lower = line.to_ascii_lowercase();
+            if let Some(v) = lower.strip_prefix("range: bytes=") {
+                range = v.trim().trim_end_matches('-').parse::<usize>().ok();
+            } else if lower.starts_with("if-range:") {
+                if_range = Some(line["if-range:".len()..].trim().to_string());
+            }
+        }
+        let size = PATCH_BYTES.len();
+        let range = range.filter(|_| if_range.as_deref().is_none_or(|e| e == ETAG));
+        let (head, body): (String, &[u8]) = match range {
+            Some(start) if start >= size => (
+                format!(
+                    "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{size}\r\nContent-Length: 0\r\n"
+                ),
+                &[],
+            ),
+            Some(start) => (
+                format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{}/{size}\r\nContent-Length: {}\r\nETag: {ETAG}\r\n",
+                    size - 1,
+                    size - start
+                ),
+                &PATCH_BYTES[start..],
+            ),
+            None => (
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nETag: {ETAG}\r\n"),
+                &PATCH_BYTES[..],
+            ),
+        };
+        stream.write_all(format!("{head}Connection: close\r\n\r\n").as_bytes())?;
+        stream.write_all(body)
+    }
+
+    /// One app launch that runs an update, in a child process.
+    fn launch_child() {
+        let dir = std::env::var(DIR_ENV).unwrap();
+        let dir = Path::new(&dir);
+        crate::test_utils::write_fake_apk(
+            dir.join("base.apk").to_str().unwrap(),
+            "hello world".as_bytes(),
+        );
+        crate::updater::tests::init_for_testing_at(dir, None, "");
+        crate::network::testing_set_network_hooks(
+            |_url, _request| {
+                Ok(crate::network::PatchCheckResponse {
+                    patch_available: true,
+                    patch: Some(crate::Patch::code(
+                        1,
+                        std::env::var(URL_ENV).unwrap(),
+                        PATCH_HASH,
+                    )),
+                    rolled_back_patch_numbers: None,
+                })
+            },
+            crate::network::download_to_path_default,
+            |_url, _event| Ok(()),
+        );
+        let result = crate::update(None);
+        println!("UPDATE_RESULT={result:?}");
+    }
+
+    fn run_child(dir: &Path, url: &str, crash_at: Option<usize>) -> std::process::Output {
+        let path = module_path!();
+        let test = format!(
+            "{}::every_crash_point_recovers",
+            path.split_once("::").map_or(path, |(_, rest)| rest)
+        );
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([test.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+            .env(DIR_ENV, dir)
+            .env(URL_ENV, url)
+            .env_remove(CRASH_AT_ENV);
+        if let Some(n) = crash_at {
+            cmd.env(CRASH_AT_ENV, n.to_string());
+        }
+        cmd.output().unwrap()
+    }
+
+    #[test]
+    fn every_crash_point_recovers() {
+        if std::env::var(DIR_ENV).is_ok() {
+            return launch_child();
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/patch/1", listener.local_addr().unwrap());
+        std::thread::spawn(move || serve(listener));
+
+        let mut n = 1;
+        loop {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let crashed = run_child(tmp.path(), &url, Some(n));
+            let crash_log = String::from_utf8_lossy(&crashed.stderr).into_owned();
+            let Some(step) = crash_log
+                .lines()
+                .find(|l| l.starts_with("crash point"))
+                .map(str::to_string)
+            else {
+                // The child got through the whole update without reaching
+                // point n: every point has been covered.
+                let out = String::from_utf8_lossy(&crashed.stdout);
+                assert!(
+                    crashed.status.success() && out.contains("UPDATE_RESULT=Ok(UpdateInstalled)"),
+                    "launch without a crash failed:\n{crash_log}\n{out}"
+                );
+                assert!(n > 10, "too few crash points ({}) to be real", n - 1);
+                eprintln!("covered {} crash points", n - 1);
+                break;
+            };
+            assert!(!crashed.status.success(), "{step}: the child didn't stop");
+
+            let recovered = run_child(tmp.path(), &url, None);
+            let out = String::from_utf8_lossy(&recovered.stdout);
+            let result = out
+                .lines()
+                .find(|l| l.contains("UPDATE_RESULT="))
+                .unwrap_or("no result");
+            assert!(
+                recovered.status.success()
+                    && (result.contains("UPDATE_RESULT=Ok(UpdateInstalled)")
+                        || result.contains("UPDATE_RESULT=Ok(NoUpdate)")),
+                "after {step}, the next launch didn't install the patch: {result}"
+            );
+            let state: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(tmp.path().join("patches/1/state.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(state["kind"], "Installed", "after {step}: state {state}");
+            assert_eq!(
+                crate::cache::hash_file(tmp.path().join("patches/1/dlc.vmcode")).unwrap(),
+                PATCH_HASH,
+                "after {step}: wrong installed bytes"
+            );
+            n += 1;
+        }
     }
 }

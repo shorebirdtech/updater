@@ -11,6 +11,7 @@ pub mod c_api;
 // Declare other .rs file/module exists, but make them private.
 mod cache;
 mod config;
+mod crash_point;
 mod crash_reporting;
 #[cfg(unix)]
 mod crash_stack;
