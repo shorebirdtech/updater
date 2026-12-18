@@ -92,10 +92,28 @@ fn tls_crypto_provider() -> rustls::crypto::CryptoProvider {
     rustls::crypto::aws_lc_rs::default_provider()
 }
 
+/// Whether `err` means the server could not be reached (as opposed to the
+/// server answering with something we don't like).
+#[cfg(any(not(engine_http), test))]
+fn is_transport_failure(err: &ureq::Error) -> bool {
+    matches!(
+        err,
+        ureq::Error::HostNotFound
+            | ureq::Error::ConnectionFailed
+            | ureq::Error::Io(_)
+            | ureq::Error::Timeout(_)
+            // The proxy refused to open a tunnel to the server (for example,
+            // a 403 to CONNECT).
+            | ureq::Error::ConnectProxyFailed(_)
+            // An untrusted certificate, or no system roots to check it with.
+            | ureq::Error::Tls(_)
+            | ureq::Error::Rustls(_)
+    )
+}
+
 /// Sends through `ureq`.
 #[cfg(any(not(engine_http), test))]
 pub fn ureq_send(request: &Request, handler: &mut dyn ResponseHandler) -> anyhow::Result<()> {
-    use std::io::{ErrorKind, Read};
     use ureq::tls::{RootCerts, TlsConfig};
 
     // Statuses are the caller's to judge, so ureq must not turn 4xx/5xx into
@@ -113,6 +131,19 @@ pub fn ureq_send(request: &Request, handler: &mut dyn ResponseHandler) -> anyhow
             .new_agent()
     });
 
+    send_with_agent(&AGENT, request, handler)
+}
+
+/// Sends `request` with `agent`, which must not turn HTTP statuses into
+/// errors.
+#[cfg(any(not(engine_http), test))]
+fn send_with_agent(
+    agent: &ureq::Agent,
+    request: &Request,
+    handler: &mut dyn ResponseHandler,
+) -> anyhow::Result<()> {
+    use std::io::{ErrorKind, Read};
+
     let mut builder = ureq::http::Request::builder()
         .method(request.method)
         .uri(request.url);
@@ -122,24 +153,18 @@ pub fn ureq_send(request: &Request, handler: &mut dyn ResponseHandler) -> anyhow
     let http_request = builder
         .body(request.body)
         .map_err(|e| anyhow::anyhow!("Invalid HTTP request for URL {}: {e}", request.url))?;
-    let http_request = AGENT
+    let http_request = agent
         .configure_request(http_request)
         .timeout_global(request.timeout)
         .build();
-    let response = match AGENT.run(http_request) {
+    let response = match agent.run(http_request) {
         Ok(response) => response,
         // Keep ureq's error as the cause, so logs and the failure event say
         // why the server couldn't be reached (an untrusted certificate, a DNS
         // failure, a refused connection) instead of only that it couldn't.
-        Err(
-            e @ (ureq::Error::HostNotFound
-            | ureq::Error::ConnectionFailed
-            | ureq::Error::Io(_)
-            | ureq::Error::Timeout(_)
-            // An untrusted certificate, or no system roots to check it with.
-            | ureq::Error::Tls(_)
-            | ureq::Error::Rustls(_)),
-        ) => return Err(anyhow::Error::new(e).context(NetworkError::Transport)),
+        Err(e) if is_transport_failure(&e) => {
+            return Err(anyhow::Error::new(e).context(NetworkError::Transport))
+        }
         Err(e) => return Err(e.into()),
     };
 
@@ -219,5 +244,96 @@ mod tests {
         );
         let err = engine_error(HttpError::Protocol(None), "https://example.com");
         assert_eq!(err.downcast_ref::<NetworkError>(), None);
+    }
+
+    #[test]
+    fn connection_failures_are_transport_failures() {
+        let transport = [
+            ureq::Error::HostNotFound,
+            ureq::Error::ConnectionFailed,
+            ureq::Error::Io(std::io::Error::other("reset")),
+            ureq::Error::Timeout(ureq::Timeout::Global),
+            ureq::Error::ConnectProxyFailed("403 Forbidden".to_string()),
+            ureq::Error::Tls("no roots"),
+            ureq::Error::Rustls(rustls::Error::General("bad certificate".to_string())),
+        ];
+        for err in &transport {
+            assert!(is_transport_failure(err), "{err:?}");
+        }
+        let other = [
+            ureq::Error::StatusCode(500),
+            ureq::Error::BadUri("nope".to_string()),
+            ureq::Error::TooManyRedirects,
+        ];
+        for err in &other {
+            assert!(!is_transport_failure(err), "{err:?}");
+        }
+    }
+
+    struct NoHandler;
+
+    impl ResponseHandler for NoHandler {
+        fn on_response(&mut self, _status: u16, _headers: &[Header]) -> anyhow::Result<()> {
+            panic!("no response expected");
+        }
+
+        fn on_body(&mut self, _data: &[u8]) -> anyhow::Result<()> {
+            panic!("no body expected");
+        }
+    }
+
+    #[test]
+    fn proxy_refusing_connect_is_a_transport_failure_with_its_cause() {
+        use std::io::{Read, Write};
+
+        // A proxy that refuses every CONNECT. It answers before any TLS, so
+        // the request never leaves this machine.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_url = format!("http://{}", listener.local_addr().unwrap());
+        let proxy = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut received = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !received.ends_with(b"\r\n\r\n") {
+                let n = stream.read(&mut buf).unwrap();
+                assert_ne!(n, 0, "client closed before finishing CONNECT");
+                received.extend_from_slice(&buf[..n]);
+            }
+            stream.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n").unwrap();
+            String::from_utf8_lossy(&received).into_owned()
+        });
+
+        // The proxy is set explicitly: the agent in `ureq_send` reads
+        // HTTPS_PROXY and friends, which tests running in parallel must not
+        // touch.
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .proxy(Some(ureq::Proxy::new(&proxy_url).unwrap()))
+            .build()
+            .new_agent();
+        let request = Request {
+            method: "GET",
+            url: "https://updates.example.com/api/v1/patches/check",
+            headers: &[],
+            body: &[],
+            timeout: Some(Duration::from_secs(10)),
+        };
+        let err = send_with_agent(&agent, &request, &mut NoHandler).unwrap_err();
+
+        assert!(proxy
+            .join()
+            .unwrap()
+            .starts_with("CONNECT updates.example.com:443 HTTP/1.1"));
+        assert_eq!(
+            err.downcast_ref::<NetworkError>(),
+            Some(&NetworkError::Transport)
+        );
+        assert!(
+            matches!(
+                err.downcast_ref::<ureq::Error>(),
+                Some(ureq::Error::ConnectProxyFailed(_))
+            ),
+            "{err:#}"
+        );
     }
 }
