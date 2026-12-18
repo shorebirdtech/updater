@@ -434,7 +434,7 @@ mod test {
                     rolled_back_patch_numbers: None,
                 })
             },
-            |_url, dest: &Path, _resume_from: u64| HELLO_TESTS_PATCH.write_to(dest),
+            |_url, dest: &Path, _resume, _on_response| HELLO_TESTS_PATCH.write_to(dest),
             |_url, _event| Ok(()),
         );
         // There is an update available.
@@ -483,7 +483,7 @@ mod test {
                     rolled_back_patch_numbers: None,
                 })
             },
-            |_url, dest: &Path, _resume_from: u64| HELLO_TESTS_PATCH.write_to(dest),
+            |_url, dest: &Path, _resume, _on_response| HELLO_TESTS_PATCH.write_to(dest),
             |_url, _event| Ok(()),
         );
         // There is an update available.
@@ -619,7 +619,7 @@ mod test {
                     rolled_back_patch_numbers: None,
                 })
             },
-            |_url, _dest: &Path, _resume_from: u64| Err(anyhow::anyhow!("Error")),
+            |_url, _dest: &Path, _resume, _on_response| Err(anyhow::anyhow!("Error")),
             |_url, _event| Ok(()),
         );
 
@@ -664,7 +664,7 @@ mod test {
                     rolled_back_patch_numbers: None,
                 })
             },
-            |_url, dest: &Path, _resume_from: u64| HELLO_TESTS_PATCH.write_to(dest),
+            |_url, dest: &Path, _resume, _on_response| HELLO_TESTS_PATCH.write_to(dest),
             |_url, _event| Ok(()),
         );
 
@@ -719,7 +719,7 @@ mod test {
                     rolled_back_patch_numbers: None,
                 })
             },
-            |_url, dest: &Path, _resume_from: u64| HELLO_TESTS_PATCH.write_to(dest),
+            |_url, dest: &Path, _resume, _on_response| HELLO_TESTS_PATCH.write_to(dest),
             |_url, _event| Ok(()),
         );
         run_update_expecting(std::ptr::null(), SHOREBIRD_UPDATE_INSTALLED);
@@ -786,7 +786,7 @@ mod test {
                     rolled_back_patch_numbers: None,
                 })
             },
-            |_url, dest: &Path, _resume_from: u64| HELLO_TESTS_PATCH.write_to(dest),
+            |_url, dest: &Path, _resume, _on_response| HELLO_TESTS_PATCH.write_to(dest),
             |_url, _event| Ok(()),
         );
 
@@ -866,7 +866,7 @@ mod test {
                     rolled_back_patch_numbers: None,
                 })
             },
-            |_url, dest: &Path, _resume_from: u64| HELLO_TESTS_PATCH.write_to(dest),
+            |_url, dest: &Path, _resume, _on_response| HELLO_TESTS_PATCH.write_to(dest),
             |_url, _event| Ok(()),
         );
         assert!(shorebird_check_for_downloadable_update(std::ptr::null()));
@@ -951,7 +951,7 @@ mod test {
                     rolled_back_patch_numbers: None,
                 })
             },
-            |_url, dest: &Path, _resume_from: u64| HELLO_TESTS_PATCH.write_to(dest),
+            |_url, dest: &Path, _resume, _on_response| HELLO_TESTS_PATCH.write_to(dest),
             |_url, _event| Ok(()),
         );
         assert!(shorebird_check_for_downloadable_update(std::ptr::null()));
@@ -991,7 +991,7 @@ mod test {
                     rolled_back_patch_numbers: Some(vec![]),
                 })
             },
-            |_url, dest: &Path, _resume_from: u64| HELLO_TESTS_PATCH.write_to(dest),
+            |_url, dest: &Path, _resume, _on_response| HELLO_TESTS_PATCH.write_to(dest),
             |_url, _event| Ok(()),
         );
 
@@ -1038,7 +1038,7 @@ mod test {
                     rolled_back_patch_numbers: None,
                 })
             },
-            |_url, dest: &Path, _resume_from: u64| HELLO_PATCH_2_PATCH.write_to(dest),
+            |_url, dest: &Path, _resume, _on_response| HELLO_PATCH_2_PATCH.write_to(dest),
             |_url, _event| Ok(()),
         );
         assert!(shorebird_check_for_downloadable_update(std::ptr::null()));
@@ -1057,7 +1057,7 @@ mod test {
                     rolled_back_patch_numbers: Some(vec![2]),
                 })
             },
-            |_url, dest: &Path, _resume_from: u64| HELLO_TESTS_PATCH.write_to(dest),
+            |_url, dest: &Path, _resume, _on_response| HELLO_TESTS_PATCH.write_to(dest),
             |_url, _event| Ok(()),
         );
         assert!(shorebird_check_for_downloadable_update(std::ptr::null()));
@@ -1110,7 +1110,7 @@ mod test {
                     rolled_back_patch_numbers: Some(vec![]),
                 })
             },
-            |url, dest: &Path, _resume_from: u64| {
+            |url, dest: &Path, _resume, _on_response| {
                 DOWNLOADS.fetch_add(1, Ordering::SeqCst);
                 match url {
                     "2" => HELLO_PATCH_2_PATCH.write_to(dest),
@@ -1552,7 +1552,7 @@ mod test {
         const RESP: &str = r#"{"patch_available":true,"patch":{"number":1,"asset_manifest":{"manifest_url":"http://c/m","blob_base_url":"http://c/b","hash":"e3a3c8971a5278a71f0050fc3ad6e2b10fae36145996ec89ec6450cbd4bec491"}}}"#;
         testing_set_network_hooks(
             |_, _| Ok(serde_json::from_str(RESP)?),
-            |url, dest: &Path, _| {
+            |url, dest: &Path, _, _| {
                 let b = if url == "http://c/m" {
                     M.as_bytes()
                 } else {

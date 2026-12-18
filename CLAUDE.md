@@ -29,7 +29,7 @@ The Dart package and the Rust library in the engine ship independently, in eithe
 
 - Patches are zstd/bipatch, never zip. The only zip reading is `library/src/android.rs`: it parses the OS-installed, signed APK and maps `libapp.so` (or inflates it in memory if compressed), never writing entries to disk. Zip path-traversal advisories don't reach it; parsing or inflating ones could, on that trusted input.
 - The updater sends `Accept-Encoding: identity` and builds its HTTP client without gzip, so resume offsets are always raw bytes. `cdn.shorebird.cloud` serves patch files as stored, too.
-- A `Range` request gets `206` with `Content-Range` and appends; any `200` makes the updater start the file fresh. An interrupted download resumes on the next download attempt.
+- Resume is standard HTTP (RFC 9110 §14). When the response headers arrive, the updater records the object's size and `ETag` in the patch's `Downloading` state, before writing a byte. A file on disk of that size is complete however the attempt ended (killed, a failed state write, a transport error after the last byte), and is never resumed past its end. A resume sends `Range: bytes=<on disk>-` plus `If-Range: <ETag>`; a `206` appends only if its `Content-Range` starts at that offset, and any `200` starts the file fresh. A `416` whose `Content-Range: bytes */N` equals the bytes on disk means the file is complete; any other `416`, or a `206` for the wrong range, discards the file and downloads it whole in the same attempt. A fresh start deletes any old file before its request. An interrupted download resumes on the next download attempt.
 - `HEAD` on the CDN returns `405`; probe it by hand with `curl -sS -D - -o /dev/null <url>`.
 
 ## HTTP

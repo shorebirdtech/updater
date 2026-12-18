@@ -27,8 +27,30 @@ pub fn patches_crashes_url(base_url: &str) -> String {
 }
 
 pub type PatchCheckRequestFn = fn(&str, PatchCheckRequest) -> anyhow::Result<PatchCheckResponse>;
-pub type DownloadToPathFn =
-    fn(url: &str, dest: &Path, resume_from: u64) -> anyhow::Result<DownloadResult>;
+pub type DownloadToPathFn = fn(
+    url: &str,
+    dest: &Path,
+    resume: Option<&Resume>,
+    on_response: &mut dyn FnMut(&DownloadResponse) -> anyhow::Result<()>,
+) -> anyhow::Result<DownloadResult>;
+
+/// Where a download picks up: the bytes already in the file, and the
+/// object's `ETag` when it was recorded, sent as `If-Range`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Resume {
+    pub offset: u64,
+    pub etag: Option<String>,
+}
+
+/// What the server said about the object, passed to the download's
+/// `on_response` before any body byte is written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadResponse {
+    /// The object's full size, when the response says it.
+    pub expected_size: Option<u64>,
+    /// The object's `ETag`, when known.
+    pub etag: Option<String>,
+}
 pub type ReportEventFn = fn(&str, CreatePatchEventRequest) -> anyhow::Result<()>;
 pub type ReportCrashFn = fn(&str, CreateCrashReportRequest) -> anyhow::Result<()>;
 
@@ -37,7 +59,8 @@ pub type ReportCrashFn = fn(&str, CreateCrashReportRequest) -> anyhow::Result<()
 pub struct DownloadResult {
     /// Total bytes written to the file (including any previously downloaded bytes on resume).
     pub total_bytes: u64,
-    /// The Content-Length from the server response, if present.
+    /// The object's full size, from `Content-Length` (200) or
+    /// `Content-Range` (206 or 416), if the response said it.
     pub content_length: Option<u64>,
 }
 
@@ -96,45 +119,136 @@ fn patch_check_request_with(
     Ok(parsed)
 }
 
-/// Default download implementation that streams to a file with Range header
-/// support for resuming partial downloads.
+/// Default download implementation: streams to a file, resuming a partial
+/// download with standard HTTP range requests (RFC 9110 §14).
 pub fn download_to_path_default(
     url: &str,
     dest: &Path,
-    resume_from: u64,
+    resume: Option<&Resume>,
+    on_response: &mut dyn FnMut(&DownloadResponse) -> anyhow::Result<()>,
 ) -> anyhow::Result<DownloadResult> {
-    download_to_path_with(PLATFORM_SEND, url, dest, resume_from)
+    download_to_path_with(PLATFORM_SEND, url, dest, resume, on_response)
 }
 
-fn download_to_path_with(
+/// The server can't continue the file on disk from its end: a 416 whose
+/// `Content-Range` doesn't say the file is already whole, or a 206 for a
+/// different range than asked. The partial bytes are useless.
+#[derive(Debug)]
+struct RangeUnusable(String);
+
+impl std::fmt::Display for RangeUnusable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RangeUnusable {}
+
+pub(crate) fn download_to_path_with(
     send: SendFn,
     url: &str,
     dest: &Path,
-    resume_from: u64,
+    resume: Option<&Resume>,
+    on_response: &mut dyn FnMut(&DownloadResponse) -> anyhow::Result<()>,
 ) -> anyhow::Result<DownloadResult> {
-    let range = format!("bytes={resume_from}-");
-    let headers: &[(&str, &str)] = if resume_from > 0 {
-        &[("Range", &range)]
-    } else {
-        &[]
-    };
+    match download_once(send, url, dest, resume, on_response) {
+        Err(e) if resume.is_some() && e.downcast_ref::<RangeUnusable>().is_some() => {
+            shorebird_info!("{}; downloading the whole file", e);
+            if let Err(e) = std::fs::remove_file(dest) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    return Err(e).with_file_context(FileOperation::DeleteFile, dest);
+                }
+            }
+            download_once(send, url, dest, None, on_response)
+        }
+        result => result,
+    }
+}
+
+fn download_once(
+    send: SendFn,
+    url: &str,
+    dest: &Path,
+    resume: Option<&Resume>,
+    on_response: &mut dyn FnMut(&DownloadResponse) -> anyhow::Result<()>,
+) -> anyhow::Result<DownloadResult> {
+    let offset = resume.map_or(0, |r| r.offset);
+    let range = format!("bytes={offset}-");
+    let mut headers: Vec<(&str, &str)> = Vec::new();
+    if offset > 0 {
+        headers.push(("Range", &range));
+        if let Some(etag) = resume.and_then(|r| r.etag.as_deref()) {
+            headers.push(("If-Range", etag));
+        }
+    }
     let mut download = DownloadHandler {
         dest,
-        resume_from,
+        offset,
+        resume_etag: resume.and_then(|r| r.etag.clone()),
+        on_response,
         file: None,
-        content_length: None,
+        expected_size: None,
     };
-    send_checked(
+    // A 416 is an error status, which `send_checked` turns into an error
+    // before the handler sees it; its `Content-Range: bytes */N` says
+    // whether the bytes on disk are already the whole object.
+    let mut unsatisfiable_size: Option<Option<u64>> = None;
+    let result = send_checked_observing(
         send,
         &Request {
             method: "GET",
             url,
-            headers,
+            headers: &headers,
             body: &[],
             timeout: None,
         },
+        &mut |status, headers| {
+            if status == 416 {
+                unsatisfiable_size = Some(parse_unsatisfied_range_size(headers));
+            }
+        },
         &mut download,
-    )?;
+    );
+    if offset > 0 {
+        match unsatisfiable_size {
+            // Everything from `offset` on is past the end, and the end is
+            // `offset`: the file on disk is the whole object.
+            Some(Some(size)) if size == offset => {
+                shorebird_info!("Server reports all {} bytes already downloaded", size);
+                (download.on_response)(&DownloadResponse {
+                    expected_size: Some(size),
+                    etag: download.resume_etag.clone(),
+                })?;
+                return Ok(DownloadResult {
+                    total_bytes: size,
+                    content_length: Some(size),
+                });
+            }
+            Some(size) => {
+                return Err(anyhow::Error::new(RangeUnusable(format!(
+                    "Server can't resume from byte {offset} (object size {})",
+                    size.map_or("unknown".to_string(), |s| s.to_string())
+                ))));
+            }
+            None => {}
+        }
+    }
+    if let Err(e) = result {
+        // The transport failed after the last byte arrived (a connection
+        // that drops before the server's end-of-stream, say): the download
+        // is complete all the same.
+        let on_disk = std::fs::metadata(dest).map(|m| m.len()).ok();
+        match (download.file.is_some(), download.expected_size, on_disk) {
+            (true, Some(size), Some(len)) if len == size => {
+                shorebird_info!(
+                    "All {} bytes arrived before the request failed: {:#}",
+                    size,
+                    e
+                );
+            }
+            _ => return Err(e),
+        }
+    }
     if download.file.is_none() {
         bail!("HTTP client completed without delivering a response");
     }
@@ -145,7 +259,7 @@ fn download_to_path_with(
 
     Ok(DownloadResult {
         total_bytes,
-        content_length: download.content_length,
+        content_length: download.expected_size,
     })
 }
 
@@ -215,6 +329,17 @@ fn send_checked(
     request: &Request,
     handler: &mut dyn ResponseHandler,
 ) -> anyhow::Result<()> {
+    send_checked_observing(send, request, &mut |_, _| {}, handler)
+}
+
+/// [`send_checked`], also passing every response's status and headers,
+/// error statuses included, to `observe` before the check.
+fn send_checked_observing(
+    send: SendFn,
+    request: &Request,
+    observe: &mut dyn FnMut(u16, &[Header]),
+    handler: &mut dyn ResponseHandler,
+) -> anyhow::Result<()> {
     // Ask for the bytes as stored. Platform clients otherwise ask for gzip
     // and decode it, and a decoded download fails its Content-Length check.
     let mut headers = vec![("Accept-Encoding", "identity")];
@@ -227,7 +352,13 @@ fn send_checked(
         inner: handler,
         error: None,
     };
-    let result = send(&request, &mut check);
+    let result = send(
+        &request,
+        &mut Observe {
+            observe,
+            inner: &mut check,
+        },
+    );
     match check.error {
         // The server answered with an error status; that's the failure,
         // whether or not its body arrived whole.
@@ -237,6 +368,22 @@ fn send_checked(
         }
         .into()),
         None => result,
+    }
+}
+
+struct Observe<'a> {
+    observe: &'a mut dyn FnMut(u16, &[Header]),
+    inner: &'a mut dyn ResponseHandler,
+}
+
+impl ResponseHandler for Observe<'_> {
+    fn on_response(&mut self, status: u16, headers: &[Header]) -> anyhow::Result<()> {
+        (self.observe)(status, headers);
+        self.inner.on_response(status, headers)
+    }
+
+    fn on_body(&mut self, data: &[u8]) -> anyhow::Result<()> {
+        self.inner.on_body(data)
     }
 }
 
@@ -311,38 +458,63 @@ impl ResponseHandler for BufferHandler {
     }
 }
 
-/// Streams a download into `dest`, appending only when the server honored
-/// the Range request.
+/// Streams a download into `dest`, appending only when the server sent the
+/// range that was asked for.
 struct DownloadHandler<'a> {
     dest: &'a Path,
-    resume_from: u64,
+    offset: u64,
+    resume_etag: Option<String>,
+    on_response: &'a mut dyn FnMut(&DownloadResponse) -> anyhow::Result<()>,
     file: Option<File>,
-    content_length: Option<u64>,
+    expected_size: Option<u64>,
 }
 
 impl ResponseHandler for DownloadHandler<'_> {
     fn on_response(&mut self, status: u16, headers: &[Header]) -> anyhow::Result<()> {
         let dest = self.dest;
-        // Determine total file size from headers.
-        self.content_length = if status == 206 {
-            parse_content_range_total(headers)
+        let etag = find_header(headers, "etag").map(String::from);
+        let append = if status == 206 {
+            let Some((start, size)) = parse_content_range(headers) else {
+                return Err(anyhow::Error::new(RangeUnusable(
+                    "Partial response without a usable Content-Range".to_string(),
+                )));
+            };
+            if start != self.offset {
+                return Err(anyhow::Error::new(RangeUnusable(format!(
+                    "Asked for bytes from {}, got bytes from {start}",
+                    self.offset
+                ))));
+            }
+            self.expected_size = size;
+            self.offset > 0
         } else {
-            // 200: Content-Length is the full file size.
-            find_header(headers, "content-length").and_then(|v| v.parse::<u64>().ok())
+            // 200: the whole object. A server that ignores Range, or an
+            // If-Range that no longer matches, sends this: start over.
+            self.expected_size =
+                find_header(headers, "content-length").and_then(|v| v.parse::<u64>().ok());
+            false
         };
-
-        // Only resume (append) when the server actually returned 206.
-        // If the server ignored our Range header and returned 200, start fresh.
-        self.file = Some(if status == 206 && self.resume_from > 0 {
+        // Record what the server said before writing a byte, so a file that
+        // reaches `expected_size` is known complete whatever happens next.
+        (self.on_response)(&DownloadResponse {
+            expected_size: self.expected_size,
+            etag: etag.or_else(|| {
+                if append {
+                    self.resume_etag.clone()
+                } else {
+                    None
+                }
+            }),
+        })?;
+        self.file = Some(if append {
             let mut f = OpenOptions::new()
                 .write(true)
                 .open(dest)
                 .with_file_context(FileOperation::WriteFile, dest)?;
-            f.seek(SeekFrom::Start(self.resume_from))
+            f.seek(SeekFrom::Start(self.offset))
                 .with_file_context(FileOperation::WriteFile, dest)?;
             f
         } else {
-            // Fresh download (200 OK or server ignored Range): create/truncate.
             File::create(dest).with_file_context(FileOperation::CreateFile, dest)?
         });
         Ok(())
@@ -450,18 +622,34 @@ fn from_patch_check_body_error(error: serde_json::Error) -> anyhow::Error {
     }
 }
 
-/// Parses the total file size from a Content-Range header.
-/// Expected format: `bytes start-end/total` (e.g. `bytes 100-199/1000`).
-/// Returns `None` if the header is missing, malformed, or the total is `*`.
-fn parse_content_range_total(headers: &[Header]) -> Option<u64> {
-    find_header(headers, "content-range")
-        .and_then(|v| v.rsplit('/').next())
-        .and_then(|v| v.parse::<u64>().ok())
+/// Parses a 206's `Content-Range: bytes <start>-<end>/<size>` into its start
+/// and, unless it is `*`, the object's size.
+fn parse_content_range(headers: &[Header]) -> Option<(u64, Option<u64>)> {
+    let value = find_header(headers, "content-range")?.trim();
+    let rest = value.strip_prefix("bytes ")?.trim();
+    let (range, size) = rest.split_once('/')?;
+    let (start, _end) = range.split_once('-')?;
+    let start = start.trim().parse::<u64>().ok()?;
+    let size = match size.trim() {
+        "*" => None,
+        size => Some(size.parse::<u64>().ok()?),
+    };
+    Some((start, size))
+}
+
+/// Parses a 416's `Content-Range: bytes */<size>` into the object's size.
+fn parse_unsatisfied_range_size(headers: &[Header]) -> Option<u64> {
+    find_header(headers, "content-range")?
+        .trim()
+        .strip_prefix("bytes */")?
+        .trim()
+        .parse::<u64>()
+        .ok()
 }
 
 #[cfg(test)]
 /// Panicking placeholder for tests that should never reach the download step.
-pub const UNEXPECTED_DOWNLOAD: DownloadToPathFn = |_, _, _| panic!("unexpected download call");
+pub const UNEXPECTED_DOWNLOAD: DownloadToPathFn = |_, _, _, _| panic!("unexpected download call");
 
 #[cfg(test)]
 /// Panicking placeholder for tests that should never reach the report step.
@@ -776,14 +964,15 @@ pub fn download_to_path(
     network_hooks: &NetworkHooks,
     url: &str,
     path: &Path,
-    resume_from: u64,
+    resume: Option<&Resume>,
+    on_response: &mut dyn FnMut(&DownloadResponse) -> anyhow::Result<()>,
 ) -> anyhow::Result<DownloadResult> {
     shorebird_info!("Downloading patch from: {}", url);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).with_file_context(FileOperation::CreateDir, parent)?;
     }
     let download_hook = network_hooks.download_to_path_fn;
-    let result = download_hook(url, path, resume_from)?;
+    let result = download_hook(url, path, resume, on_response)?;
     shorebird_info!(
         "Downloaded patch to: {:?} ({} bytes)",
         path,
@@ -1068,7 +1257,12 @@ mod tests {
             },
         );
         assert!(result.is_err());
-        let result = (network_hooks.download_to_path_fn)("", std::path::Path::new("/tmp/test"), 0);
+        let result = (network_hooks.download_to_path_fn)(
+            "",
+            std::path::Path::new("/tmp/test"),
+            None,
+            &mut |_| Ok(()),
+        );
         assert!(result.is_err());
     }
 
@@ -1100,20 +1294,151 @@ mod tests {
     }
 
     #[test]
-    fn parse_content_range_total_valid() {
+    fn parse_content_range_valid() {
         let headers = headers(&[("Content-Range", "bytes 100-199/1000")]);
-        assert_eq!(super::parse_content_range_total(&headers), Some(1000));
+        assert_eq!(
+            super::parse_content_range(&headers),
+            Some((100, Some(1000)))
+        );
     }
 
     #[test]
-    fn parse_content_range_total_missing() {
-        assert_eq!(super::parse_content_range_total(&headers(&[])), None);
+    fn parse_content_range_missing() {
+        assert_eq!(super::parse_content_range(&headers(&[])), None);
     }
 
     #[test]
-    fn parse_content_range_total_unknown_size() {
+    fn parse_content_range_unknown_size() {
         let headers = headers(&[("content-range", "bytes 100-199/*")]);
-        assert_eq!(super::parse_content_range_total(&headers), None);
+        assert_eq!(super::parse_content_range(&headers), Some((100, None)));
+    }
+
+    #[test]
+    fn parse_content_range_malformed() {
+        for value in [
+            "100-199/1000",
+            "bytes */1000",
+            "bytes x-199/1000",
+            "bytes 100-199/x",
+        ] {
+            let headers = headers(&[("Content-Range", value)]);
+            assert_eq!(super::parse_content_range(&headers), None, "{value}");
+        }
+    }
+
+    #[test]
+    fn parse_unsatisfied_range_size_valid() {
+        let headers = headers(&[("Content-Range", "bytes */1000")]);
+        assert_eq!(super::parse_unsatisfied_range_size(&headers), Some(1000));
+        assert_eq!(
+            super::parse_unsatisfied_range_size(&super::tests::headers(&[])),
+            None
+        );
+        let other = super::tests::headers(&[("Content-Range", "bytes 0-9/1000")]);
+        assert_eq!(super::parse_unsatisfied_range_size(&other), None);
+    }
+
+    /// Answers 200 with an 11-byte body and `Content-Length: 11`, delivers
+    /// `delivered` of those bytes, then fails as a dropped connection does.
+    fn send_then_drop(
+        delivered: usize,
+    ) -> impl Fn(&crate::http::Request, &mut dyn crate::http::ResponseHandler) -> anyhow::Result<()>
+    {
+        move |_request, handler| {
+            handler.on_response(
+                200,
+                &headers(&[("Content-Length", "11"), ("ETag", "\"v1\"")]),
+            )?;
+            handler.on_body(&b"hello world"[..delivered])?;
+            Err(NetworkError::Transport.into())
+        }
+    }
+
+    // Way in #2: Apple's client reports "The network connection was lost"
+    // when the connection drops after the last DATA frame but before the
+    // server's end-of-stream. Every byte arrived, so the download is done.
+    #[test]
+    fn transport_error_after_last_byte_completes_the_download() {
+        fn send(
+            r: &crate::http::Request,
+            h: &mut dyn crate::http::ResponseHandler,
+        ) -> anyhow::Result<()> {
+            send_then_drop(11)(r, h)
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("patch");
+        let mut seen = Vec::new();
+        let result = super::download_to_path_with(send, "http://x/patch", &dest, None, &mut |r| {
+            seen.push(r.clone());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(result.total_bytes, 11);
+        assert_eq!(result.content_length, Some(11));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"hello world");
+        assert_eq!(
+            seen,
+            vec![super::DownloadResponse {
+                expected_size: Some(11),
+                etag: Some("\"v1\"".to_string()),
+            }]
+        );
+    }
+
+    #[test]
+    fn transport_error_before_last_byte_is_an_error() {
+        fn send(
+            r: &crate::http::Request,
+            h: &mut dyn crate::http::ResponseHandler,
+        ) -> anyhow::Result<()> {
+            send_then_drop(5)(r, h)
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("patch");
+        let err =
+            super::download_to_path_with(send, "http://x/patch", &dest, None, &mut |_| Ok(()))
+                .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<NetworkError>(),
+            Some(&NetworkError::Transport)
+        );
+        assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn resume_sends_range_and_if_range_and_416_with_matching_size_is_complete() {
+        for (name, send) in TRANSPORTS {
+            let mut server = mockito::Server::new();
+            let ranged = server
+                .mock("GET", "/patch")
+                .match_header("range", "bytes=11-")
+                .match_header("if-range", "\"v1\"")
+                .with_status(416)
+                .with_header("content-range", "bytes */11")
+                .create();
+            let dir = tempfile::tempdir().unwrap();
+            let dest = dir.path().join("patch");
+            std::fs::write(&dest, "hello world").unwrap();
+            let resume = super::Resume {
+                offset: 11,
+                etag: Some("\"v1\"".to_string()),
+            };
+            let result = super::download_to_path_with(
+                send,
+                &format!("{}/patch", server.url()),
+                &dest,
+                Some(&resume),
+                &mut |_| Ok(()),
+            )
+            .unwrap();
+            ranged.assert();
+            assert_eq!(result.total_bytes, 11, "{name}");
+            assert_eq!(std::fs::read(&dest).unwrap(), b"hello world", "{name}");
+        }
+    }
+
+    fn resume_at(offset: u64) -> Option<super::Resume> {
+        (offset > 0).then_some(super::Resume { offset, etag: None })
     }
 
     fn patch_check_request() -> super::PatchCheckRequest {
@@ -1159,7 +1484,8 @@ mod tests {
                 send,
                 "http://asdfasdfasdfasdfasdf.asdfasdf/patch/1",
                 &dir.path().join("patch"),
-                0,
+                None,
+                &mut |_| Ok(()),
             )
             .unwrap_err();
             assert_eq!(
@@ -1376,9 +1702,14 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let dest = dir.path().join("patch");
             std::fs::write(&dest, "stale contents that are longer").unwrap();
-            let result =
-                super::download_to_path_with(send, &format!("{}/patch", server.url()), &dest, 0)
-                    .unwrap();
+            let result = super::download_to_path_with(
+                send,
+                &format!("{}/patch", server.url()),
+                &dest,
+                resume_at(0).as_ref(),
+                &mut |_| Ok(()),
+            )
+            .unwrap();
             assert_eq!(std::fs::read(&dest).unwrap(), b"hello world", "{name}");
             assert_eq!(result.total_bytes, 11, "{name}");
             assert_eq!(result.content_length, Some(11), "{name}");
@@ -1400,9 +1731,14 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let dest = dir.path().join("patch");
             std::fs::write(&dest, "hello ").unwrap();
-            let result =
-                super::download_to_path_with(send, &format!("{}/patch", server.url()), &dest, 6)
-                    .unwrap();
+            let result = super::download_to_path_with(
+                send,
+                &format!("{}/patch", server.url()),
+                &dest,
+                resume_at(6).as_ref(),
+                &mut |_| Ok(()),
+            )
+            .unwrap();
             mock.assert();
             assert_eq!(std::fs::read(&dest).unwrap(), b"hello world", "{name}");
             assert_eq!(result.total_bytes, 11, "{name}");
@@ -1422,9 +1758,14 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let dest = dir.path().join("patch");
             std::fs::write(&dest, "hello ").unwrap();
-            let result =
-                super::download_to_path_with(send, &format!("{}/patch", server.url()), &dest, 6)
-                    .unwrap();
+            let result = super::download_to_path_with(
+                send,
+                &format!("{}/patch", server.url()),
+                &dest,
+                resume_at(6).as_ref(),
+                &mut |_| Ok(()),
+            )
+            .unwrap();
             assert_eq!(std::fs::read(&dest).unwrap(), b"hello world", "{name}");
             assert_eq!(result.total_bytes, 11, "{name}");
         }
@@ -1442,9 +1783,14 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let dest = dir.path().join("patch");
             std::fs::write(&dest, "hello ").unwrap();
-            let err =
-                super::download_to_path_with(send, &format!("{}/patch", server.url()), &dest, 6)
-                    .unwrap_err();
+            let err = super::download_to_path_with(
+                send,
+                &format!("{}/patch", server.url()),
+                &dest,
+                resume_at(6).as_ref(),
+                &mut |_| Ok(()),
+            )
+            .unwrap_err();
             assert_eq!(
                 err.downcast_ref::<NetworkError>(),
                 Some(&NetworkError::Server {
@@ -1470,9 +1816,14 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let dest = dir.path().join("patch");
             std::fs::write(&dest, "hello ").unwrap();
-            let err =
-                super::download_to_path_with(send, &format!("{}/patch", server.url()), &dest, 6)
-                    .unwrap_err();
+            let err = super::download_to_path_with(
+                send,
+                &format!("{}/patch", server.url()),
+                &dest,
+                resume_at(6).as_ref(),
+                &mut |_| Ok(()),
+            )
+            .unwrap_err();
             assert_eq!(
                 err.to_string(),
                 "not_found (status 404): No such patch.",
@@ -1508,7 +1859,11 @@ mod tests {
             });
             let dir = tempfile::tempdir().unwrap();
             let dest = dir.path().join("patch");
-            let err = super::download_to_path_with(send, &url, &dest, 0).unwrap_err();
+            let err =
+                super::download_to_path_with(send, &url, &dest, resume_at(0).as_ref(), &mut |_| {
+                    Ok(())
+                })
+                .unwrap_err();
             assert_eq!(
                 crate::updater::classify_failure(&err),
                 crate::updater::FailureCategory::Network,
