@@ -1277,15 +1277,24 @@ fn download_and_install_patch(
             }
             crate::crash_point::crash_point("stale download removed");
             // Record `Downloading` *before* the network call so we can detect
-            // partial files on the next attempt and resume.
-            with_mut_state(|state| {
+            // partial files on the next attempt and resume. Checked in the
+            // same state write, so another process's install that finished
+            // since the check above isn't overwritten.
+            let installed = with_mut_state(|state| {
+                if installed_under(state, patch) {
+                    return Ok(true);
+                }
                 state.lifecycle_mut().record_download_started(
                     patch.number,
                     download_url,
                     hash,
                     patch.hash_signature.as_deref(),
-                )
+                )?;
+                Ok(false)
             })?;
+            if installed {
+                return Ok(UpdateStatus::UpdateInstalled);
+            }
             Some(None)
         }
     };
@@ -1340,25 +1349,34 @@ fn download_and_install_patch(
     if already_installed(patch) {
         return Ok(UpdateStatus::UpdateInstalled);
     }
-    install_downloaded_patch(
+    match install_downloaded_patch(
         config,
         patch.number,
         hash,
         &download_path,
         patch.asset_manifest.as_ref(),
-    )
+    ) {
+        // Another process installed the patch while this one did; its
+        // install stands.
+        Err(_) if already_installed(patch) => Ok(UpdateStatus::UpdateInstalled),
+        result => result,
+    }
 }
 
 /// Whether `patch` is already `Installed` under the offer's signature.
 fn already_installed(patch: &crate::network::Patch) -> bool {
-    with_state(|state| {
-        Ok(matches!(
-            state.lifecycle().read_state(patch.number),
-            Some(lifecycle::PatchState::Installed { signature, .. })
-                if signature == patch.hash_signature
-        ))
-    })
-    .unwrap_or(false)
+    with_state(|state| Ok(installed_under(state, patch))).unwrap_or(false)
+}
+
+/// `Installed` records no hash, so the signature is what's compared: in the
+/// unsigned case another offer of the same patch number matches too. Only
+/// a race reaches this; `decide_start` reselects an `Installed` patch first.
+fn installed_under(state: &UpdaterState, patch: &crate::network::Patch) -> bool {
+    matches!(
+        state.lifecycle().read_state(patch.number),
+        Some(lifecycle::PatchState::Installed { signature, .. })
+            if signature == patch.hash_signature
+    )
 }
 
 /// Makes an already-installed patch the next-boot patch again, without
@@ -1521,7 +1539,9 @@ fn staging_sibling(path: &Path, suffix: &str) -> PathBuf {
 }
 
 /// Removes every [`staging_sibling`] of `path` with `suffix`, file or
-/// directory. Best effort.
+/// directory, whose process has exited (one killed mid-install). A live
+/// process's staging is left alone: removing it would fail that install.
+/// Best effort.
 fn remove_staging_siblings(path: &Path, suffix: &str) {
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
         return;
@@ -1534,6 +1554,13 @@ fn remove_staging_siblings(path: &Path, suffix: &str) {
     for entry in entries.flatten() {
         let entry_name = entry.file_name().to_string_lossy().into_owned();
         if entry_name.starts_with(&prefix) && entry_name.ends_with(&end) {
+            let pid = entry_name[prefix.len()..]
+                .split('-')
+                .next()
+                .and_then(|p| p.parse::<u32>().ok());
+            if pid.is_some_and(process_may_be_running) {
+                continue;
+            }
             let p = entry.path();
             let _ = if p.is_dir() {
                 fs::remove_dir_all(&p)
@@ -1542,6 +1569,31 @@ fn remove_staging_siblings(path: &Path, suffix: &str) {
             };
         }
     }
+}
+
+/// Whether process `pid` may still be running. This process counts as
+/// running: its own staging belongs to an install still in progress.
+#[cfg(unix)]
+fn process_may_be_running(pid: u32) -> bool {
+    if pid == std::process::id() {
+        return true;
+    }
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // Signal 0 checks for the process without signalling it. EPERM means it
+    // exists under another user.
+    // SAFETY: kill with signal 0 has no effect on the target.
+    let alive = unsafe { libc::kill(pid, 0) } == 0;
+    alive || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Elsewhere (Windows) a file or directory another process has open can't
+/// be removed or renamed, so removing a live install's staging fails
+/// harmlessly; only this process's own staging is skipped.
+#[cfg(not(unix))]
+fn process_may_be_running(pid: u32) -> bool {
+    pid == std::process::id()
 }
 
 /// Inflates `download_path` into `output_path` and checks the result's hash,
@@ -1580,8 +1632,12 @@ fn inflate_and_check(
     }) {
         // Hash mismatch — bytes decompressed but produced the wrong
         // result. Most often a customer build/release mismatch on their
-        // side; deterministic on this device.
-        mark_patch_bad(patch_number, BadReason::InstallHashMismatch);
+        // side; deterministic on this device. A file that couldn't be read
+        // (another process's install removed it, say) is no evidence
+        // against the patch.
+        if !e.chain().any(|c| c.is::<std::io::Error>()) {
+            mark_patch_bad(patch_number, BadReason::InstallHashMismatch);
+        }
         return Err(e);
     }
     Ok(())
@@ -1621,11 +1677,12 @@ pub(crate) mod tests_install_race {
     }
 
     pub(super) fn between_inflate_and_check() {
-        BETWEEN_INFLATE_AND_CHECK.with(|s| {
-            if let Some(step) = s.borrow_mut().as_mut() {
-                step();
-            }
-        });
+        // Taken out while it runs, like `before_assets_swap`.
+        let step = BETWEEN_INFLATE_AND_CHECK.with(|s| s.borrow_mut().take());
+        if let Some(mut step) = step {
+            step();
+            BETWEEN_INFLATE_AND_CHECK.with(|s| *s.borrow_mut() = Some(step));
+        }
     }
 }
 
@@ -6431,6 +6488,58 @@ mod resume_edge_case_tests {
         Ok(())
     }
 
+    /// Another process runs its whole install between this one's inflate
+    /// and hash check. Neither removes the other's staging nor tombstones
+    /// the patch.
+    #[serial]
+    #[test]
+    fn install_finished_by_another_process_mid_install_stands() -> Result<()> {
+        let tmp_dir = TempDir::new().unwrap();
+        let (config, download, installed) = downloaded_patch_1(&tmp_dir)?;
+        let other = {
+            let (config, download) = (config.clone(), download.clone());
+            move || {
+                super::install_downloaded_patch(&config, 1, PATCH_HASH, &download, None).unwrap();
+            }
+        };
+        setup_hooks_with_download(crate::network::UNEXPECTED_DOWNLOAD);
+        let patch = crate::Patch::code(1, "http://example.com/patch/1", PATCH_HASH);
+        super::tests_install_race::set_between_inflate_and_check(Some(Box::new(other)));
+        let result = super::download_and_install_patch(
+            &config,
+            &patch,
+            crate::cache::lifecycle::DownloadAction::Complete,
+        );
+        super::tests_install_race::set_between_inflate_and_check(None);
+        assert_eq!(result?, crate::UpdateStatus::UpdateInstalled);
+        assert!(matches!(
+            patch_1_state(&tmp_dir),
+            crate::cache::lifecycle::PatchState::Installed { .. }
+        ));
+        assert_eq!(crate::cache::hash_file(&installed)?, PATCH_HASH);
+        Ok(())
+    }
+
+    /// A staging file of a live process is left alone; one whose process
+    /// has exited is removed.
+    #[cfg(unix)]
+    #[test]
+    fn only_dead_processes_staging_is_removed() -> Result<()> {
+        let tmp_dir = TempDir::new().unwrap();
+        let target = tmp_dir.path().join("dlc.vmcode");
+        let mine = super::staging_sibling(&target, "tmp");
+        fs::write(&mine, b"x")?;
+        let mut child = std::process::Command::new("true").spawn()?;
+        let dead_pid = child.id();
+        child.wait()?;
+        let dead = target.with_file_name(format!("dlc.vmcode.{dead_pid}-0.tmp"));
+        fs::write(&dead, b"x")?;
+        super::remove_staging_siblings(&target, "tmp");
+        assert!(mine.exists());
+        assert!(!dead.exists());
+        Ok(())
+    }
+
     /// Two processes installing the same patch: the first finishes and
     /// deletes the compressed download, then the second gets to inflate. The
     /// second fails, but must not tombstone the patch the first installed.
@@ -6464,6 +6573,10 @@ mod resume_edge_case_tests {
     fn inflate_io_failure_does_not_tombstone() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let tmp_dir = TempDir::new().unwrap();
+        // Root reads the file whatever its mode.
+        if unsafe { libc::geteuid() } == 0 {
+            return Ok(());
+        }
         let (config, download, _installed) = downloaded_patch_1(&tmp_dir)?;
         fs::set_permissions(&download, fs::Permissions::from_mode(0o000))?;
         let result = super::install_downloaded_patch(&config, 1, PATCH_HASH, &download, None);
