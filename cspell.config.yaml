@@ -84,6 +84,7 @@ words:
   - mocktail
   - msvc
   - NODEFER
+  - nocapture
   - nscloud
   - ONSTACK
   - oslog
