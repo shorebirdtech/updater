@@ -3220,4 +3220,55 @@ mod tests {
         assert!(!lc.patch_dir(2).exists());
         assert!(matches!(lc.read_state(1), Some(PatchState::Bad { .. })));
     }
+
+    #[test]
+    fn place_install_replaces_what_a_dead_install_left() {
+        let (tmp, lc) = fixture();
+        std::fs::create_dir_all(lc.installed_assets_dir(1).join("files")).unwrap();
+        std::fs::write(lc.installed_assets_dir(1).join("old"), b"old").unwrap();
+        std::fs::write(lc.installed_artifact_path(1), b"old").unwrap();
+
+        let install = create_install_dir(tmp.path(), 1).unwrap();
+        std::fs::write(staged_artifact_path(&install), b"new").unwrap();
+        std::fs::create_dir_all(staged_assets_dir(&install)).unwrap();
+        std::fs::write(staged_assets_dir(&install).join("new"), b"new").unwrap();
+        lc.place_install(1, &install, true, true).unwrap();
+
+        assert_eq!(
+            std::fs::read(lc.installed_artifact_path(1)).unwrap(),
+            b"new"
+        );
+        assert!(lc.installed_assets_dir(1).join("new").exists());
+        assert!(!lc.installed_assets_dir(1).join("old").exists());
+        // The old assets wait in the install directory, removed with it.
+        assert!(install.join("replaced-assets/old").exists());
+    }
+
+    #[test]
+    fn place_install_errs_when_the_staged_artifact_is_gone() {
+        let (tmp, lc) = fixture();
+        let install = create_install_dir(tmp.path(), 1).unwrap();
+        assert!(lc.place_install(1, &install, true, false).is_err());
+        assert!(!lc.installed_artifact_path(1).exists());
+    }
+
+    #[cfg(unix)] // Windows doesn't open a directory to set its time.
+    #[test]
+    fn cleanup_stale_install_dirs_removes_only_old_install_dirs() {
+        let (tmp, lc) = fixture();
+        let young = create_install_dir(tmp.path(), 1).unwrap();
+        let old = create_install_dir(tmp.path(), 1).unwrap();
+        let other = tmp.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        for dir in [&old, &other] {
+            std::fs::File::open(dir)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - STALE_INSTALL_AGE)
+                .unwrap();
+        }
+        lc.cleanup_stale_install_dirs();
+        assert!(young.exists());
+        assert!(!old.exists());
+        assert!(other.exists());
+    }
 }
