@@ -47,7 +47,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-use super::{asset_manifest, disk_io, signing};
+use super::{asset_manifest, disk_io, signing, UpdateLock};
 use crate::yaml::PatchVerificationMode;
 
 const PATCHES_DIR: &str = "patches";
@@ -815,11 +815,14 @@ impl PatchLifecycle {
     /// [`Self::uninstall_preserving_running_assets`]. Removes numeric patch
     /// directories that have no `state.json` and are not referenced by any
     /// release pointer, leaving tombstones, in-flight downloads, and installed
-    /// patches intact.
+    /// patches intact. An asset-only install writes no `state.json` until it
+    /// finishes, so its directory looks orphaned too: nothing is removed while
+    /// another process is updating. The next launch sweeps again.
     pub fn cleanup_unreferenced_patch_dirs(&self) {
         let Ok(entries) = std::fs::read_dir(self.patches_root()) else {
             return;
         };
+        let mut update_lock = None;
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             let Ok(num) = name.parse::<usize>() else {
@@ -830,6 +833,14 @@ impl PatchLifecycle {
                 || Some(num) == self.pointers.currently_booting_patch;
             if referenced || self.state_path(num).exists() {
                 continue;
+            }
+            // Taken only when there's something to remove.
+            if update_lock.is_none() {
+                update_lock = UpdateLock::try_acquire(&self.state_root);
+                // An install could have finished just before the lock was taken.
+                if update_lock.is_none() || self.state_path(num).exists() {
+                    return;
+                }
             }
             if let Err(e) = self.forget_dir(num) {
                 shorebird_error!("cleanup_unreferenced_patch_dirs({}) failed: {:?}", num, e);
@@ -3112,6 +3123,13 @@ mod tests {
         assert_eq!(lc.pointers().next_boot_patch, None);
         assert!(!lc.installed_artifact_path(2).exists());
         assert!(lc.installed_assets_root(2).is_some());
+
+        // An update in another process may be writing that directory: an
+        // asset-only install has no state file until it finishes.
+        let updating = UpdateLock::try_acquire(&lc.state_root).unwrap();
+        lc.cleanup_unreferenced_patch_dirs();
+        assert!(lc.patch_dir(2).exists());
+        drop(updating);
 
         lc.cleanup_unreferenced_patch_dirs();
         assert!(!lc.patch_dir(2).exists());
