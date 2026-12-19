@@ -103,6 +103,8 @@ pub fn ureq_send(request: &Request, handler: &mut dyn ResponseHandler) -> anyhow
     static AGENT: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
         ureq::Agent::config_builder()
             .http_status_as_error(false)
+            // Also refuses a redirect to a plain http URL.
+            .https_only(!crate::network::HTTP_ALLOWED)
             .tls_config(
                 TlsConfig::builder()
                     .root_certs(RootCerts::PlatformVerifier)

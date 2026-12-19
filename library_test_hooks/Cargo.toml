@@ -17,7 +17,8 @@ libc = "0.2.98"
 # `test-hooks` widens the visibility of internal items the C symbols below
 # call into (e.g. `testing_reset_config`). Production builds of `updater`
 # do not enable this feature.
-updater = { path = "../library", features = ["test-hooks"] }
+# `allow-http`: the fixture corpus and Dart integration tests serve plain http.
+updater = { path = "../library", features = ["test-hooks", "allow-http"] }
 
 [build-dependencies]
 cbindgen = "0.29.2"

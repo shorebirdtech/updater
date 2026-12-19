@@ -483,6 +483,7 @@ pub fn init(
     let config = YamlConfig::from_yaml(yaml)
         .map_err(|err| InitError::InvalidArgument("yaml".to_string(), err.to_string()))?;
     require_signature_verifier(&config, crate::engine_callbacks::has_signature_verifier())?;
+    require_https_base_url(&config)?;
 
     let libapp_path = libapp_path_from_settings(&app_config.original_libapp_paths)?;
     shorebird_debug!("libapp_path: {:?}", libapp_path);
@@ -512,6 +513,26 @@ fn require_signature_verifier(config: &YamlConfig, has_verifier: bool) -> Result
         return Err(InitError::NoSignatureVerifier);
     }
     Ok(())
+}
+
+/// Refuses to start with a `base_url` that isn't https: the patch check, events
+/// and crash reports all go there. Like any bad config, this leaves the app on
+/// its base release.
+fn require_https_base_url(config: &YamlConfig) -> Result<(), InitError> {
+    if crate::network::HTTP_ALLOWED {
+        shorebird_warn!("Built with allow-http: plain http URLs are allowed");
+    }
+    match config
+        .base_url
+        .as_deref()
+        .map(crate::network::require_https)
+    {
+        Some(Err(e)) => {
+            shorebird_error!("{}", e);
+            Err(InitError::InvalidArgument("base_url".to_string(), e.0))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// If, at initialization time, we detect that we were in the process of booting a patch, report a
@@ -659,6 +680,14 @@ fn decide_patch_start(
         ),
         _ => return None,
     };
+    // A non-https URL is a bad offer, refused before anything is downloaded.
+    if let Some(e) = patch
+        .urls()
+        .find_map(|u| crate::network::require_https(u).err())
+    {
+        shorebird_error!("Patch {}: {}", patch.number, e);
+        return None;
+    }
     let action = lifecycle.decide_start(patch.number, url, hash, sig);
     if matches!(action, DownloadAction::Fresh) && patch.hash.is_some() {
         if let Some(m) = patch.asset_manifest.as_ref() {
@@ -2656,6 +2685,122 @@ patch_verification: bogus_mode
             }
             _ => panic!("Expected InvalidArgument error, got: {:?}", result),
         }
+    }
+
+    fn init_with_base_url(tmp_dir: &TempDir, base_url: &str) -> Result<(), crate::InitError> {
+        testing_reset_config();
+        let cache_dir = tmp_dir.path().to_str().unwrap().to_string();
+        crate::init(
+            crate::AppConfig {
+                app_storage_dir: cache_dir.clone(),
+                code_cache_dir: cache_dir,
+                release_version: "1.0.0+1".to_string(),
+                host_bundle_id: None,
+                original_libapp_paths: vec![tmp_dir
+                    .path()
+                    .join("lib/arch/libapp.so")
+                    .to_str()
+                    .unwrap()
+                    .to_string()],
+            },
+            Box::new(FakeExternalFileProvider {}),
+            &format!("app_id: test_app\nbase_url: {base_url}\n"),
+        )
+    }
+
+    #[serial]
+    #[test]
+    fn init_refuses_a_base_url_that_is_not_https() {
+        let tmp_dir = TempDir::new().unwrap();
+        crate::network::testing_with_https_required(|| {
+            for url in ["http://localhost:8080", "ftp://example.com", "example.com"] {
+                assert_eq!(
+                    init_with_base_url(&tmp_dir, url),
+                    Err(crate::InitError::InvalidArgument(
+                        "base_url".to_string(),
+                        url.to_string()
+                    ))
+                );
+                // Not initialized: the app runs its base release.
+                assert!(with_config(|_| Ok(())).is_err());
+            }
+            assert_eq!(init_with_base_url(&tmp_dir, "HTTPS://example.com"), Ok(()));
+        });
+    }
+
+    /// Offers `patch` from the patch check, with a download hook that fails
+    /// the test if called.
+    fn offer_patch(patch: fn() -> Patch) {
+        static OFFER: Mutex<Option<fn() -> Patch>> = Mutex::new(None);
+        *OFFER.lock().unwrap() = Some(patch);
+        testing_set_network_hooks(
+            |_url, _request| {
+                Ok(PatchCheckResponse {
+                    patch_available: true,
+                    patch: Some(OFFER.lock().unwrap().unwrap()()),
+                    rolled_back_patch_numbers: None,
+                })
+            },
+            |url, _dest, _resume, _on_response| panic!("unexpected download of {url}"),
+            |_url, _event| Ok(()),
+        );
+    }
+
+    #[serial]
+    #[test]
+    fn a_patch_offered_over_http_is_refused_before_download() -> anyhow::Result<()> {
+        fn manifest(
+            manifest_url: &str,
+            blob_base_url: &str,
+        ) -> crate::network::PatchAssetManifestRef {
+            crate::network::PatchAssetManifestRef {
+                manifest_url: manifest_url.to_string(),
+                blob_base_url: blob_base_url.to_string(),
+                hash: "00".repeat(32),
+                hash_signature: None,
+            }
+        }
+        let offers: [fn() -> Patch; 4] = [
+            || Patch::code(1, "http://example.com/patch/1", "abc123"),
+            || Patch::code(1, "patch/1", "abc123"),
+            || Patch {
+                number: 1,
+                asset_manifest: Some(manifest(
+                    "http://example.com/manifest.json",
+                    "https://example.com/blobs",
+                )),
+                ..Default::default()
+            },
+            || Patch {
+                asset_manifest: Some(manifest(
+                    "https://example.com/manifest.json",
+                    "http://example.com/blobs",
+                )),
+                ..Patch::code(1, "https://example.com/patch/1", "abc123")
+            },
+        ];
+        for offer in offers {
+            let tmp_dir = TempDir::new().unwrap();
+            init_for_testing(&tmp_dir, None);
+            offer_patch(offer);
+            crate::network::testing_with_https_required(|| -> anyhow::Result<()> {
+                assert!(!super::check_for_downloadable_update(None)?);
+                let err = super::update(None).unwrap_err();
+                assert_eq!(
+                    err.downcast_ref::<crate::UpdateError>(),
+                    Some(&crate::UpdateError::BadServerResponse)
+                );
+                Ok(())
+            })?;
+            // A failed check, nothing more: no event, and the patch isn't
+            // recorded (so not Bad either).
+            with_state(|state| {
+                assert!(state.copy_events(10).is_empty());
+                Ok(())
+            })?;
+            assert!(!tmp_dir.path().join("patches/1").exists());
+        }
+        Ok(())
     }
 
     #[serial]
