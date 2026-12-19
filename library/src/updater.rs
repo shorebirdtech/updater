@@ -1236,7 +1236,7 @@ fn download_and_install_patch(
             .ok_or(UpdateError::BadServerResponse)?;
         let install = InstallDir::create(config, patch.number)?;
         stage_patch_assets(config, patch.number, manifest_ref, false, &install.0)?;
-        return finalize_installed_patch(config, patch.number, &install.0, None, true);
+        return finalize_installed_patch(config, patch.number, None, &install.0, true);
     };
 
     let download_path =
@@ -1546,8 +1546,8 @@ fn install_downloaded_patch(
     finalize_installed_patch(
         config,
         patch_number,
+        Some((hash, installed_size)),
         &install.0,
-        Some(installed_size),
         asset_manifest.is_some(),
     )
 }
@@ -1555,22 +1555,29 @@ fn install_downloaded_patch(
 /// Moves the install staged in `install_dir` into place and records patch
 /// `patch_number` `Installed`, in one hold of the state lock, unless another
 /// process installed it first: then that install stands, and this one's
-/// files are dropped with `install_dir`. `installed_code_size` is `None` for
-/// an asset-only patch.
+/// files are dropped with `install_dir`. `code` is the hash this attempt
+/// checked the artifact against and the artifact's size, or `None` for an
+/// asset-only patch.
 fn finalize_installed_patch(
     config: &UpdateConfig,
     patch_number: usize,
+    code: Option<(&str, u64)>,
     install_dir: &Path,
-    installed_code_size: Option<u64>,
     has_assets: bool,
 ) -> anyhow::Result<UpdateStatus> {
+    let installed_code_size = code.map(|(_, size)| size);
     let installed_here = with_mut_state(|state| {
         let lc = state.lifecycle_mut();
-        match (lc.read_state(patch_number), installed_code_size) {
+        match (lc.read_state(patch_number), code) {
             (Some(lifecycle::PatchState::Installed { .. }), _) => return Ok(false),
-            (Some(lifecycle::PatchState::Downloaded { .. }), Some(_)) | (None, None) => {}
-            // Rolled back, marked bad, or downloading again since this
-            // install started: not this install's to finish.
+            // The signature recorded at `Installed` comes from `Downloaded`,
+            // so it must be the offer this attempt checked the bytes for.
+            (Some(lifecycle::PatchState::Downloaded { hash, .. }), Some((checked, _)))
+                if hash == checked => {}
+            (None, None) => {}
+            // Rolled back, marked bad, or downloading again (perhaps another
+            // offer) since this install started: not this install's to
+            // finish.
             (other, _) => anyhow::bail!(
                 "Patch {patch_number} changed state during install ({other:?}); not installing it."
             ),
@@ -1702,12 +1709,23 @@ fn collect_local_asset_blobs(
     blobs
 }
 
-/// Marks `patch_number` Bad{reason} and recomputes `next_boot_patch`.
+/// Marks `patch_number` Bad{reason} after a failed install and recomputes
+/// `next_boot_patch`, unless another process has installed it meanwhile:
+/// that install's bytes matched the hash, and may be about to boot.
 /// Errors are logged but not propagated — the caller is already
 /// returning the underlying install error and the state-machine
 /// bookkeeping is best-effort relative to that.
 fn mark_patch_bad(patch_number: usize, reason: BadReason) {
     let result = with_mut_state(|state| {
+        if let Some(lifecycle::PatchState::Installed { .. }) =
+            state.lifecycle().read_state(patch_number)
+        {
+            shorebird_info!(
+                "Patch {} was installed by another process; not marking it bad.",
+                patch_number
+            );
+            return Ok(());
+        }
         state.lifecycle_mut().mark_bad(patch_number, reason)?;
         state.lifecycle_mut().recompute_next_boot()
     });
@@ -6354,6 +6372,56 @@ mod resume_edge_case_tests {
         Ok(())
     }
 
+    /// An install that fails doesn't tombstone a patch another process
+    /// installed meanwhile.
+    #[serial]
+    #[test]
+    fn failed_install_leaves_another_process_install_alone() -> Result<()> {
+        use crate::cache::lifecycle::PatchState;
+        let tmp_dir = TempDir::new().unwrap();
+        let (config, download) = downloaded_patch_1(&tmp_dir)?;
+        let other = config.clone();
+        let other_download = download.clone();
+        crate::crash_point::set_step_hook(Some(Box::new(move |step| {
+            if step == "patch inflated" {
+                // Another process installs the patch; then this one's
+                // inflated bytes turn out wrong.
+                super::install_downloaded_patch(&other, 1, PATCH_HASH, &other_download, None)
+                    .unwrap();
+            }
+        })));
+        let result = super::install_downloaded_patch(&config, 1, &"0".repeat(64), &download, None);
+        crate::crash_point::set_step_hook(None);
+        assert!(result.is_err());
+        assert!(matches!(
+            patch_1_state(&tmp_dir),
+            PatchState::Installed { .. }
+        ));
+        assert!(tmp_dir.path().join("patches/1/dlc.vmcode").exists());
+        Ok(())
+    }
+
+    /// An install for one offer doesn't finish a patch number another
+    /// process has since started downloading under another offer.
+    #[serial]
+    #[test]
+    fn install_does_not_finish_another_offer() -> Result<()> {
+        use crate::cache::lifecycle::PatchState;
+        let tmp_dir = TempDir::new().unwrap();
+        let (config, download) = downloaded_patch_1(&tmp_dir)?;
+        let other_offer = PatchState::Downloaded {
+            url: "http://example.com/patch/1".to_string(),
+            hash: "0".repeat(64),
+            signature: Some("other".to_string()),
+            size: PATCH_BYTES.len() as u64,
+        };
+        crate::cache::disk_io::write(&other_offer, &tmp_dir.path().join("patches/1/state.json"))?;
+        assert!(super::install_downloaded_patch(&config, 1, PATCH_HASH, &download, None).is_err());
+        assert_eq!(patch_1_state(&tmp_dir), other_offer);
+        assert!(!tmp_dir.path().join("patches/1/dlc.vmcode").exists());
+        Ok(())
+    }
+
     /// Steps of an install at which no lock is held, so another process's
     /// install can run between them.
     const UNLOCKED_INSTALL_STEPS: [&str; 4] = [
@@ -7677,13 +7745,12 @@ mod crash_point_tests {
                     .collect::<Vec<_>>()
                     .join("\n----\n")
             };
-            for launch in &launches {
-                assert!(
-                    !launch.result.contains("UpdateIsBadPatch"),
-                    "trial {trial}:\n{}",
-                    logs()
-                );
-            }
+            let state = std::fs::read_to_string(tmp.path().join("patches/1/state.json"));
+            assert!(
+                !state.as_deref().is_ok_and(|s| s.contains("\"Bad\"")),
+                "trial {trial}: {state:?}\n{}",
+                logs()
+            );
             assert_installed(tmp.path(), &launch(tmp.path(), &url, None), "the race");
         }
     }

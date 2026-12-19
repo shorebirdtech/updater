@@ -919,6 +919,12 @@ impl PatchLifecycle {
         has_code: bool,
         has_assets: bool,
     ) -> Result<()> {
+        // Staging writes the manifest first. If it's gone, launch cleanup
+        // removed this install's directory mid-staging, and what's there now
+        // is only the assets staged since.
+        if has_assets && !asset_manifest::manifest_path(&staged_assets_dir(install_dir)).is_file() {
+            bail!("Staged assets of patch {n} have no manifest; not installing them.");
+        }
         let dir = self.patch_dir(n);
         std::fs::create_dir_all(&dir).with_file_context(FileOperation::CreateDir, &dir)?;
         if has_code {
@@ -3232,6 +3238,11 @@ mod tests {
         std::fs::write(staged_artifact_path(&install), b"new").unwrap();
         std::fs::create_dir_all(staged_assets_dir(&install)).unwrap();
         std::fs::write(staged_assets_dir(&install).join("new"), b"new").unwrap();
+        std::fs::write(
+            asset_manifest::manifest_path(&staged_assets_dir(&install)),
+            b"{}",
+        )
+        .unwrap();
         lc.place_install(1, &install, true, true).unwrap();
 
         assert_eq!(
@@ -3242,6 +3253,18 @@ mod tests {
         assert!(!lc.installed_assets_dir(1).join("old").exists());
         // The old assets wait in the install directory, removed with it.
         assert!(install.join("replaced-assets/old").exists());
+    }
+
+    #[test]
+    fn place_install_errs_when_the_staged_assets_have_no_manifest() {
+        let (tmp, lc) = fixture();
+        let install = create_install_dir(tmp.path(), 1).unwrap();
+        // What a launch cleanup mid-staging leaves: later assets, no manifest.
+        let files = asset_manifest::asset_files_path(&staged_assets_dir(&install));
+        std::fs::create_dir_all(&files).unwrap();
+        std::fs::write(files.join("late"), b"late").unwrap();
+        assert!(lc.place_install(1, &install, false, true).is_err());
+        assert!(!lc.installed_assets_dir(1).exists());
     }
 
     #[test]
