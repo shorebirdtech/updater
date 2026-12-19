@@ -120,8 +120,7 @@ fn ureq_agent(idle: Duration) -> ureq::Agent {
                 .unversioned_rustls_crypto_provider(std::sync::Arc::new(tls_crypto_provider()))
                 .build(),
         )
-        // Opening the connection and the TLS handshake happen before
-        // `IdleTimeout` wraps it.
+        // Opening the TCP connection happens before `IdleTimeout` wraps it.
         .timeout_connect(Some(idle))
         .build();
     let connector = DefaultConnector::new().chain(IdleTimeout(idle));
@@ -178,6 +177,25 @@ impl IdleTransport {
             ..timeout
         }
     }
+
+    /// Says a wait that timed out on the idle timeout did so, rather than
+    /// letting it carry the reason of ureq's own, later, timeout.
+    fn idle_error<T>(
+        &self,
+        timeout: ureq::unversioned::transport::NextTimeout,
+        bounded: ureq::unversioned::transport::NextTimeout,
+        result: Result<T, ureq::Error>,
+    ) -> Result<T, ureq::Error> {
+        match result {
+            Err(ureq::Error::Timeout(_)) if bounded != timeout => {
+                Err(ureq::Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("no data sent or received for {:?}", self.idle),
+                )))
+            }
+            other => other,
+        }
+    }
 }
 
 #[cfg(any(not(engine_http), test))]
@@ -191,16 +209,18 @@ impl ureq::unversioned::transport::Transport for IdleTransport {
         amount: usize,
         timeout: ureq::unversioned::transport::NextTimeout,
     ) -> Result<(), ureq::Error> {
-        let timeout = self.bounded(timeout);
-        self.inner.transmit_output(amount, timeout)
+        let bounded = self.bounded(timeout);
+        let result = self.inner.transmit_output(amount, bounded);
+        self.idle_error(timeout, bounded, result)
     }
 
     fn await_input(
         &mut self,
         timeout: ureq::unversioned::transport::NextTimeout,
     ) -> Result<bool, ureq::Error> {
-        let timeout = self.bounded(timeout);
-        self.inner.await_input(timeout)
+        let bounded = self.bounded(timeout);
+        let result = self.inner.await_input(bounded);
+        self.idle_error(timeout, bounded, result)
     }
 
     fn is_open(&mut self) -> bool {
@@ -328,9 +348,9 @@ mod tests {
     }
 
     /// Gets `url` with no overall timeout through an agent whose idle
-    /// timeout is 300 ms.
-    fn get_with_short_idle_timeout(url: &str) -> (anyhow::Result<()>, Vec<u8>, Duration) {
-        let agent = ureq_agent(Duration::from_millis(300));
+    /// timeout is `idle`.
+    fn get_with_idle_timeout(url: &str, idle: Duration) -> (anyhow::Result<()>, Vec<u8>, Duration) {
+        let agent = ureq_agent(idle);
         let request = Request {
             method: "GET",
             url,
@@ -347,11 +367,15 @@ mod tests {
     #[test]
     fn server_that_never_answers_times_out_as_network() {
         let url = serve_once(|_| std::thread::sleep(Duration::from_secs(10)));
-        let (result, _, elapsed) = get_with_short_idle_timeout(&url);
+        let (result, _, elapsed) = get_with_idle_timeout(&url, Duration::from_millis(300));
         let err = result.unwrap_err();
         assert_eq!(
             err.downcast_ref::<NetworkError>(),
             Some(&NetworkError::Transport),
+            "{err:#}"
+        );
+        assert!(
+            format!("{err:#}").contains("no data sent or received for 300ms"),
             "{err:#}"
         );
         assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
@@ -365,11 +389,15 @@ mod tests {
             let _ = stream.flush();
             std::thread::sleep(Duration::from_secs(10));
         });
-        let (result, body, elapsed) = get_with_short_idle_timeout(&url);
+        let (result, body, elapsed) = get_with_idle_timeout(&url, Duration::from_millis(300));
         let err = result.unwrap_err();
         assert_eq!(
             err.downcast_ref::<NetworkError>(),
             Some(&NetworkError::Transport),
+            "{err:#}"
+        );
+        assert!(
+            format!("{err:#}").contains("no data sent or received for 300ms"),
             "{err:#}"
         );
         assert_eq!(body, b"partial");
@@ -381,17 +409,17 @@ mod tests {
     fn slow_but_steady_download_does_not_time_out() {
         use std::io::Write;
         let url = serve_once(|stream| {
-            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n");
-            for _ in 0..10 {
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n");
+            for _ in 0..20 {
                 std::thread::sleep(Duration::from_millis(100));
                 let _ = stream.write_all(b"x");
                 let _ = stream.flush();
             }
         });
-        let (result, body, elapsed) = get_with_short_idle_timeout(&url);
+        let (result, body, elapsed) = get_with_idle_timeout(&url, Duration::from_secs(1));
         result.unwrap();
-        assert_eq!(body, b"xxxxxxxxxx");
-        assert!(elapsed > Duration::from_millis(900), "{elapsed:?}");
+        assert_eq!(body, [b'x'; 20]);
+        assert!(elapsed > Duration::from_millis(1900), "{elapsed:?}");
     }
 
     #[test]
