@@ -26,6 +26,86 @@ pub fn patches_crashes_url(base_url: &str) -> String {
     format!("{base_url}/api/v1/patches/crashes")
 }
 
+/// Whether this build may send requests to plain `http` URLs: only with the
+/// `allow-http` Cargo feature (see library/Cargo.toml), and in this crate's
+/// own unit tests, whose servers speak plain http.
+///
+/// cbindgen:ignore
+pub(crate) const HTTP_ALLOWED: bool = cfg!(any(test, feature = "allow-http"));
+
+/// A URL the updater won't send a request to: not `https`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct InsecureUrl(pub String);
+
+impl std::fmt::Display for InsecureUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Refusing a URL that isn't https: {}", self.0)
+    }
+}
+
+impl std::error::Error for InsecureUrl {}
+
+/// Whether `url` is an absolute `https` URL with a host. The scheme (up to
+/// the first `:`, RFC 3986 §3.1) compares case-insensitively; `http`, any
+/// other scheme, and a URL with no scheme are all refused.
+pub fn is_https_url(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once(':') else {
+        return false;
+    };
+    let Some(after_slashes) = rest.strip_prefix("//") else {
+        return false;
+    };
+    let authority = after_slashes
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    let host_and_port = authority.rsplit('@').next().unwrap_or_default();
+    scheme.eq_ignore_ascii_case("https")
+        && !host_and_port.is_empty()
+        && !host_and_port.starts_with(':')
+}
+
+/// Refuses `url` unless it's `https` (see [`is_https_url`]) or this build
+/// allows plain http ([`HTTP_ALLOWED`]).
+pub fn require_https(url: &str) -> Result<(), InsecureUrl> {
+    if http_allowed() || is_https_url(url) {
+        Ok(())
+    } else {
+        Err(InsecureUrl(url.to_string()))
+    }
+}
+
+#[cfg(not(test))]
+fn http_allowed() -> bool {
+    HTTP_ALLOWED
+}
+
+#[cfg(test)]
+thread_local! {
+    static ENFORCE_HTTPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn http_allowed() -> bool {
+    !ENFORCE_HTTPS.with(std::cell::Cell::get)
+}
+
+/// Runs `f` with https required on this thread, as a build without the
+/// `allow-http` feature requires it, so a unit test can check where a URL is
+/// refused.
+#[cfg(test)]
+pub(crate) fn testing_with_https_required<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ENFORCE_HTTPS.with(|e| e.set(false));
+        }
+    }
+    ENFORCE_HTTPS.with(|e| e.set(true));
+    let _reset = Reset;
+    f()
+}
+
 pub type PatchCheckRequestFn = fn(&str, PatchCheckRequest) -> anyhow::Result<PatchCheckResponse>;
 pub type DownloadToPathFn = fn(
     url: &str,
@@ -317,6 +397,8 @@ fn send_checked(
     request: &Request,
     handler: &mut dyn ResponseHandler,
 ) -> anyhow::Result<()> {
+    // Every request goes through here: the last check that it's https.
+    require_https(request.url)?;
     // Ask for the bytes as stored. Platform clients otherwise ask for gzip
     // and decode it, and a decoded download fails its Content-Length check.
     let mut headers = vec![("Accept-Encoding", "identity")];
@@ -689,6 +771,15 @@ impl Patch {
             hash_signature: None,
             asset_manifest: None,
         }
+    }
+
+    /// Every URL the offer asks the updater to fetch from.
+    pub fn urls(&self) -> impl Iterator<Item = &str> {
+        let manifest = self
+            .asset_manifest
+            .iter()
+            .flat_map(|m| [m.manifest_url.as_str(), m.blob_base_url.as_str()]);
+        self.download_url.as_deref().into_iter().chain(manifest)
     }
 }
 
@@ -1370,6 +1461,90 @@ mod tests {
             Some(&NetworkError::Transport)
         );
         assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn only_https_urls_with_a_host_are_https() {
+        for url in [
+            "https://api.shorebird.dev",
+            "https://cdn.example.com/app/patches/2/blobs",
+            "HTTPS://example.com/patch",
+            "HtTpS://example.com:443/p?q#f",
+            "https://user@example.com/p",
+            "https://[::1]:8443/p",
+        ] {
+            assert!(super::is_https_url(url), "{url} should be https");
+        }
+        for url in [
+            "http://api.shorebird.dev",
+            "HTTP://example.com",
+            "ftp://example.com/patch",
+            "file:///data/patch",
+            "https-alt://example.com",
+            "https:example.com",
+            "https:/example.com",
+            "https://",
+            "https:///patch",
+            "https://user@/patch",
+            "https://:443/patch",
+            " https://example.com",
+            "//example.com/patch",
+            "example.com/patch",
+            "",
+        ] {
+            assert!(!super::is_https_url(url), "{url:?} should not be https");
+        }
+    }
+
+    #[test]
+    fn require_https_refuses_http_unless_this_build_allows_it() {
+        // Unit tests allow http, as the `allow-http` feature does.
+        assert_eq!(super::require_https("http://localhost:8080"), Ok(()));
+        super::testing_with_https_required(|| {
+            assert_eq!(super::require_https("https://example.com"), Ok(()));
+            assert_eq!(
+                super::require_https("http://10.0.2.2:8080"),
+                Err(super::InsecureUrl("http://10.0.2.2:8080".to_string()))
+            );
+        });
+        assert_eq!(super::require_https("http://localhost:8080"), Ok(()));
+    }
+
+    /// The last check, under every request: nothing is sent to a URL that
+    /// isn't https, whichever path built it.
+    #[test]
+    fn no_request_is_sent_to_a_url_that_is_not_https() {
+        fn send(
+            r: &crate::http::Request,
+            _: &mut dyn crate::http::ResponseHandler,
+        ) -> anyhow::Result<()> {
+            panic!("unexpected request to {}", r.url)
+        }
+        super::testing_with_https_required(|| {
+            let err =
+                super::report_event_with(send, "http://x/events", event_request()).unwrap_err();
+            assert!(
+                err.downcast_ref::<super::InsecureUrl>().is_some(),
+                "{err:#}"
+            );
+            let err =
+                super::patch_check_request_with(send, "http://x/check", patch_check_request())
+                    .unwrap_err();
+            assert!(
+                err.downcast_ref::<super::InsecureUrl>().is_some(),
+                "{err:#}"
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let dest = dir.path().join("patch");
+            let err =
+                super::download_to_path_with(send, "http://x/patch", &dest, None, &mut |_| Ok(()))
+                    .unwrap_err();
+            assert!(
+                err.downcast_ref::<super::InsecureUrl>().is_some(),
+                "{err:#}"
+            );
+            assert!(!dest.exists());
+        });
     }
 
     // Rule 4: a 416 means the state is out of step with the server, even

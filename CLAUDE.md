@@ -42,6 +42,7 @@ The Dart package and the Rust library in the engine ship independently, in eithe
 ## HTTP
 
 - iOS, macOS and Android send requests through the engine's client, on the platform's HTTP stack; every other target uses `ureq` on rustls (`library/src/http.rs`).
+- Every URL must be `https`: `network::require_https` refuses the rest (`base_url` fails init; a non-https patch URL is a `BadServerResponse` before any download; `send_checked` and ureq's `https_only` back it up). For a local plain-http server (an Android emulator reaches the host at `10.0.2.2`, so no loopback exemption), build with the `allow-http` Cargo feature (see `library/Cargo.toml`); `library_test_hooks` turns it on, and release and engine builds (`-p updater`) never do.
 - Don't write a Shorebird-owned HTTP client or response parser; use the platform's stack or a widely used, fuzzed library. A device-installed root (an MDM profile, a TLS-inspecting proxy) or a wrongly issued certificate gets past TLS, so the parser sees untrusted bytes before any patch hash or signature check.
 
 ## Landing a PR

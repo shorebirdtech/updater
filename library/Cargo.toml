@@ -17,6 +17,21 @@ crate-type = ["lib", "cdylib", "staticlib"]
 # Production builds (the cdylib/staticlib that ships in the engine) do not
 # enable this feature; only `library_test_hooks` does.
 test-hooks = ["dep:ring", "dep:ureq"]
+# Lets the updater send requests to plain `http://` URLs. Off by default: a
+# release build, and the engine's (`cargo build --release -p updater`),
+# refuses any URL that isn't https, the shorebird.yaml `base_url` at init and
+# a patch's download, manifest and blob URLs before any request. For local
+# testing only, against a server on your machine:
+#
+#   cargo build -p updater --features allow-http
+#
+# with `base_url: http://<host>:<port>` in shorebird.yaml. In an engine
+# build, add `--features allow-http` to the cargo command in
+# engine/src/flutter/shell/common/shorebird/build_rust_updater.py. An Android
+# emulator reaches the host at 10.0.2.2, not localhost, so there's no
+# loopback-only exemption; this flag is the only way to allow http.
+# `library_test_hooks` turns it on, as its test servers speak plain http.
+allow-http = []
 
 [dependencies]
 # Used for error handling for now.
