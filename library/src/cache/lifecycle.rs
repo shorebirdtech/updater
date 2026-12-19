@@ -11,8 +11,6 @@
 //!       {N}/
 //!         state.json                 # PatchState
 //!         dlc.vmcode                 # installed artifact (Installed only)
-//!     installing-{N}-{pid}-{nonce}/  # one install attempt's private files
-//!       dlc.vmcode, assets/          # moved into patches/{N}/ by rename
 //!   {download_root}/
 //!     {N}                            # compressed bytes (Downloading/Downloaded)
 //!
@@ -49,23 +47,13 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-use super::{asset_manifest, disk_io, signing};
-use crate::file_errors::{FileOperation, IoResultExt};
+use super::{asset_manifest, disk_io, signing, UpdateLock};
 use crate::yaml::PatchVerificationMode;
 
 const PATCHES_DIR: &str = "patches";
 const PATCH_STATE_FILE: &str = "state.json";
 const POINTERS_FILE: &str = "pointers.json";
 const ASSETS_DIR: &str = "assets";
-const ARTIFACT_FILE: &str = "dlc.vmcode";
-const INSTALL_DIR_PREFIX: &str = "installing-";
-
-/// How old an install directory must be before launch cleanup removes it.
-/// A killed install leaves its directory behind; one still running elsewhere
-/// is younger than this. Removing a running one costs only that attempt (its
-/// rename then fails with an I/O error, which retries), so this bounds wasted
-/// work, not correctness.
-const STALE_INSTALL_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 fn default_true() -> bool {
     true
@@ -440,31 +428,7 @@ pub fn installed_artifact_path(state_root: &Path, n: usize) -> PathBuf {
     state_root
         .join(PATCHES_DIR)
         .join(n.to_string())
-        .join(ARTIFACT_FILE)
-}
-
-/// Creates a directory, under `state_root` (so its contents move into
-/// `patches/` by rename), that only this install attempt of patch `n`
-/// writes. Its layout is a patch directory's: see [`staged_artifact_path`]
-/// and [`staged_assets_dir`].
-pub fn create_install_dir(state_root: &Path, n: usize) -> std::io::Result<PathBuf> {
-    let dir = state_root.join(format!(
-        "{INSTALL_DIR_PREFIX}{n}-{}-{}",
-        std::process::id(),
-        uuid::Uuid::new_v4().simple()
-    ));
-    std::fs::create_dir_all(&dir)?;
-    Ok(dir)
-}
-
-/// Where an install in `install_dir` writes the inflated artifact.
-pub fn staged_artifact_path(install_dir: &Path) -> PathBuf {
-    install_dir.join(ARTIFACT_FILE)
-}
-
-/// Where an install in `install_dir` writes the patch's assets.
-pub fn staged_assets_dir(install_dir: &Path) -> PathBuf {
-    install_dir.join(ASSETS_DIR)
+        .join("dlc.vmcode")
 }
 
 /// Root directory for installed patch assets (`{state_root}/patches/{N}/assets`).
@@ -851,11 +815,14 @@ impl PatchLifecycle {
     /// [`Self::uninstall_preserving_running_assets`]. Removes numeric patch
     /// directories that have no `state.json` and are not referenced by any
     /// release pointer, leaving tombstones, in-flight downloads, and installed
-    /// patches intact.
+    /// patches intact. An asset-only install writes no `state.json` until it
+    /// finishes, so its directory looks orphaned too: nothing is removed while
+    /// another process is updating. The next launch sweeps again.
     pub fn cleanup_unreferenced_patch_dirs(&self) {
         let Ok(entries) = std::fs::read_dir(self.patches_root()) else {
             return;
         };
+        let mut update_lock = None;
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             let Ok(num) = name.parse::<usize>() else {
@@ -867,83 +834,18 @@ impl PatchLifecycle {
             if referenced || self.state_path(num).exists() {
                 continue;
             }
+            // Taken only when there's something to remove.
+            if update_lock.is_none() {
+                update_lock = UpdateLock::try_acquire(&self.state_root);
+                // An install could have finished just before the lock was taken.
+                if update_lock.is_none() || self.state_path(num).exists() {
+                    return;
+                }
+            }
             if let Err(e) = self.forget_dir(num) {
                 shorebird_error!("cleanup_unreferenced_patch_dirs({}) failed: {:?}", num, e);
             }
         }
-    }
-
-    /// Launch sweep for the directories of install attempts that were killed
-    /// (see [`create_install_dir`]). A directory younger than
-    /// [`STALE_INSTALL_AGE`] may belong to an install still running in
-    /// another process of the app, so it is left for a later launch.
-    pub fn cleanup_stale_install_dirs(&self) {
-        let Ok(entries) = std::fs::read_dir(&self.state_root) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            if !entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with(INSTALL_DIR_PREFIX)
-            {
-                continue;
-            }
-            // A time in the future (the clock moved back) counts as young.
-            let stale = entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .is_ok_and(|t| t.elapsed().is_ok_and(|age| age >= STALE_INSTALL_AGE));
-            if stale {
-                if let Err(e) = std::fs::remove_dir_all(entry.path()) {
-                    shorebird_error!("Failed to remove {:?}: {:?}", entry.path(), e);
-                }
-            }
-        }
-    }
-
-    /// Moves an install of patch `n` staged in `install_dir` (see
-    /// [`create_install_dir`]) into `patches/{N}/`: the artifact if
-    /// `has_code`, the assets if `has_assets`, each by one rename, so no
-    /// reader ever sees either half written. Call with the state lock held,
-    /// before recording the install: until then nothing reads these paths.
-    ///
-    /// What is already there was left by an install that died before
-    /// recording itself, and is replaced. A rename replaces a file, but not
-    /// a directory (never on Windows, only an empty one elsewhere), so old
-    /// assets are first moved into `install_dir`, to be removed with it.
-    pub fn place_install(
-        &self,
-        n: usize,
-        install_dir: &Path,
-        has_code: bool,
-        has_assets: bool,
-    ) -> Result<()> {
-        // Staging writes the manifest first. If it's gone, launch cleanup
-        // removed this install's directory mid-staging, and what's there now
-        // is only the assets staged since.
-        if has_assets && !asset_manifest::manifest_path(&staged_assets_dir(install_dir)).is_file() {
-            bail!("Staged assets of patch {n} have no manifest; not installing them.");
-        }
-        let dir = self.patch_dir(n);
-        std::fs::create_dir_all(&dir).with_file_context(FileOperation::CreateDir, &dir)?;
-        if has_code {
-            let dest = self.installed_artifact_path(n);
-            std::fs::rename(staged_artifact_path(install_dir), &dest)
-                .with_file_context(FileOperation::RenameFile, &dest)?;
-        }
-        if has_assets {
-            let dest = self.installed_assets_dir(n);
-            match std::fs::rename(&dest, install_dir.join("replaced-assets")) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(e).with_file_context(FileOperation::RenameFile, &dest);
-                }
-                _ => {}
-            }
-            std::fs::rename(staged_assets_dir(install_dir), &dest)
-                .with_file_context(FileOperation::RenameFile, &dest)?;
-        }
-        Ok(())
     }
 
     /// Records that patch `n` failed to boot. Marks the patch
@@ -3222,76 +3124,15 @@ mod tests {
         assert!(!lc.installed_artifact_path(2).exists());
         assert!(lc.installed_assets_root(2).is_some());
 
+        // An update in another process may be writing that directory: an
+        // asset-only install has no state file until it finishes.
+        let updating = UpdateLock::try_acquire(&lc.state_root).unwrap();
+        lc.cleanup_unreferenced_patch_dirs();
+        assert!(lc.patch_dir(2).exists());
+        drop(updating);
+
         lc.cleanup_unreferenced_patch_dirs();
         assert!(!lc.patch_dir(2).exists());
         assert!(matches!(lc.read_state(1), Some(PatchState::Bad { .. })));
-    }
-
-    #[test]
-    fn place_install_replaces_what_a_dead_install_left() {
-        let (tmp, lc) = fixture();
-        std::fs::create_dir_all(lc.installed_assets_dir(1).join("files")).unwrap();
-        std::fs::write(lc.installed_assets_dir(1).join("old"), b"old").unwrap();
-        std::fs::write(lc.installed_artifact_path(1), b"old").unwrap();
-
-        let install = create_install_dir(tmp.path(), 1).unwrap();
-        std::fs::write(staged_artifact_path(&install), b"new").unwrap();
-        std::fs::create_dir_all(staged_assets_dir(&install)).unwrap();
-        std::fs::write(staged_assets_dir(&install).join("new"), b"new").unwrap();
-        std::fs::write(
-            asset_manifest::manifest_path(&staged_assets_dir(&install)),
-            b"{}",
-        )
-        .unwrap();
-        lc.place_install(1, &install, true, true).unwrap();
-
-        assert_eq!(
-            std::fs::read(lc.installed_artifact_path(1)).unwrap(),
-            b"new"
-        );
-        assert!(lc.installed_assets_dir(1).join("new").exists());
-        assert!(!lc.installed_assets_dir(1).join("old").exists());
-        // The old assets wait in the install directory, removed with it.
-        assert!(install.join("replaced-assets/old").exists());
-    }
-
-    #[test]
-    fn place_install_errs_when_the_staged_assets_have_no_manifest() {
-        let (tmp, lc) = fixture();
-        let install = create_install_dir(tmp.path(), 1).unwrap();
-        // What a launch cleanup mid-staging leaves: later assets, no manifest.
-        let files = asset_manifest::asset_files_path(&staged_assets_dir(&install));
-        std::fs::create_dir_all(&files).unwrap();
-        std::fs::write(files.join("late"), b"late").unwrap();
-        assert!(lc.place_install(1, &install, false, true).is_err());
-        assert!(!lc.installed_assets_dir(1).exists());
-    }
-
-    #[test]
-    fn place_install_errs_when_the_staged_artifact_is_gone() {
-        let (tmp, lc) = fixture();
-        let install = create_install_dir(tmp.path(), 1).unwrap();
-        assert!(lc.place_install(1, &install, true, false).is_err());
-        assert!(!lc.installed_artifact_path(1).exists());
-    }
-
-    #[cfg(unix)] // Windows doesn't open a directory to set its time.
-    #[test]
-    fn cleanup_stale_install_dirs_removes_only_old_install_dirs() {
-        let (tmp, lc) = fixture();
-        let young = create_install_dir(tmp.path(), 1).unwrap();
-        let old = create_install_dir(tmp.path(), 1).unwrap();
-        let other = tmp.path().join("other");
-        std::fs::create_dir(&other).unwrap();
-        for dir in [&old, &other] {
-            std::fs::File::open(dir)
-                .unwrap()
-                .set_modified(std::time::SystemTime::now() - STALE_INSTALL_AGE)
-                .unwrap();
-        }
-        lc.cleanup_stale_install_dirs();
-        assert!(young.exists());
-        assert!(!old.exists());
-        assert!(other.exists());
     }
 }

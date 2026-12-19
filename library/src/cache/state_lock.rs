@@ -1,4 +1,4 @@
-// Cross-process exclusion for the updater's state files.
+// Cross-process exclusion for the updater's state files and for updates.
 
 use std::{
     fs::{File, OpenOptions},
@@ -7,6 +7,7 @@ use std::{
 };
 
 const LOCK_FILE_NAME: &str = "state.lock";
+const UPDATE_LOCK_FILE_NAME: &str = "update.lock";
 
 /// An exclusive advisory lock on `{cache_dir}/state.lock`, held until drop.
 ///
@@ -56,12 +57,7 @@ impl StateLock {
     }
 
     fn try_acquire(cache_dir: &Path, timeout: Duration) -> std::io::Result<File> {
-        std::fs::create_dir_all(cache_dir)?;
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(cache_dir.join(LOCK_FILE_NAME))?;
+        let file = open_lock_file(cache_dir, LOCK_FILE_NAME)?;
         // Neither flock nor LockFileEx takes a timeout, so poll the
         // non-blocking form with a short backoff, as SQLite's default busy
         // handler does.
@@ -80,6 +76,68 @@ impl StateLock {
         }
         Ok(file)
     }
+}
+
+/// An exclusive advisory lock on `{cache_dir}/update.lock`, held for a whole
+/// update: the patch check, download and install.
+///
+/// Only one process of an app updates at a time, so none sees another's
+/// download or install half done. It's separate from [`StateLock`], which
+/// startup waits on: nothing waits on this one. Like [`StateLock`], it's
+/// released when its process dies. A holder that is alive but suspended keeps
+/// it, so the app's other processes don't update until it resumes or exits;
+/// they still launch normally.
+pub struct UpdateLock {
+    file: Option<File>,
+}
+
+impl UpdateLock {
+    /// Takes the lock without waiting; `None` means another process is
+    /// updating. If the lock file can't be opened or locked, logs and returns
+    /// a lock that holds nothing, so the device still gets updates.
+    pub fn try_acquire(cache_dir: &Path) -> Option<Self> {
+        let locked = open_lock_file(cache_dir, UPDATE_LOCK_FILE_NAME)
+            .and_then(|file| Ok(try_lock_exclusive(&file)?.then_some(file)));
+        match locked {
+            Ok(Some(file)) => Some(Self { file: Some(file) }),
+            Ok(None) => None,
+            Err(e) => {
+                shorebird_warn!("Failed to lock updates in {:?}: {:?}", cache_dir, e);
+                Some(Self { file: None })
+            }
+        }
+    }
+}
+
+impl Drop for UpdateLock {
+    fn drop(&mut self) {
+        if let Some(file) = &self.file {
+            unlock(file);
+        }
+    }
+}
+
+/// Unlocks before the file closes. On Unix closing isn't enough: a child the
+/// app forked meanwhile has the same open file, and would keep it locked.
+#[cfg(unix)]
+fn unlock(file: &File) {
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: the fd is valid for as long as `file` is borrowed.
+    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+}
+
+#[cfg(windows)]
+fn unlock(file: &File) {
+    let _ = file.unlock();
+}
+
+fn open_lock_file(cache_dir: &Path, name: &str) -> std::io::Result<File> {
+    std::fs::create_dir_all(cache_dir)?;
+    OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(cache_dir.join(name))
 }
 
 /// Takes the lock if it's free. `Ok(false)` means another open holds it.
@@ -149,6 +207,30 @@ mod tests {
         // depend on timing: only how long the wait takes does.
         let second = StateLock::acquire_within(tmp.path(), Duration::from_millis(10));
         assert!(second._file.is_none());
+    }
+
+    #[test]
+    fn update_lock_excludes_until_dropped_and_is_not_the_state_lock() {
+        let tmp = TempDir::new().unwrap();
+        let first = UpdateLock::try_acquire(tmp.path()).unwrap();
+        assert!(first.file.is_some());
+        assert!(UpdateLock::try_acquire(tmp.path()).is_none());
+        // Startup's lock stays free during an update.
+        assert!(StateLock::acquire_within(tmp.path(), Duration::ZERO)
+            ._file
+            .is_some());
+        // As a forked child would, this keeps the same open file.
+        let _inherited = first.file.as_ref().unwrap().try_clone().unwrap();
+        drop(first);
+        assert!(UpdateLock::try_acquire(tmp.path()).is_some());
+    }
+
+    #[test]
+    fn update_lock_that_cannot_be_opened_does_not_stop_updates() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir(tmp.path().join(UPDATE_LOCK_FILE_NAME)).unwrap();
+        let lock = UpdateLock::try_acquire(tmp.path()).unwrap();
+        assert!(lock.file.is_none());
     }
 
     #[test]
