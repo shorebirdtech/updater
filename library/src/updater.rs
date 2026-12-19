@@ -1452,10 +1452,44 @@ fn reselect_installed_patch(
 
 /// Inflates the compressed bytes at `download_path` into the lifecycle's
 /// installed location, hash-checks the result, and transitions the patch
-/// from `Downloaded` to `Installed`. Marks the patch `Bad` (with the
-/// appropriate reason) on inflate or hash-check failure so the next
-/// update cycle short-circuits via `decide_start`.
+/// from `Downloaded` to `Installed`. Marks the patch `Bad` on bytes that
+/// won't decompress or a hash mismatch, so the next update cycle
+/// short-circuits via `decide_start`. Any other failure (a full disk, say)
+/// leaves it `Downloaded` for a later attempt, and the partly written
+/// artifact is deleted so a failed install never keeps the disk full.
 fn install_downloaded_patch(
+    config: &UpdateConfig,
+    patch_number: usize,
+    hash: &str,
+    download_path: &Path,
+    asset_manifest: Option<&PatchAssetManifestRef>,
+) -> anyhow::Result<UpdateStatus> {
+    let result =
+        install_downloaded_patch_inner(config, patch_number, hash, download_path, asset_manifest);
+    if result.is_err() {
+        // `mark_bad` already deletes the artifact; this covers the other
+        // failures. Never touch one another process installed.
+        let installed = with_mut_state(|state| {
+            Ok(matches!(
+                state.lifecycle().read_state(patch_number),
+                Some(lifecycle::PatchState::Installed { .. })
+            ))
+        })
+        .unwrap_or(true);
+        if !installed {
+            let path =
+                lifecycle::installed_artifact_path(Path::new(&config.storage_dir), patch_number);
+            if let Err(e) = std::fs::remove_file(&path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    shorebird_warn!("Failed to remove partial install {:?}: {:?}", path, e);
+                }
+            }
+        }
+    }
+    result
+}
+
+fn install_downloaded_patch_inner(
     config: &UpdateConfig,
     patch_number: usize,
     hash: &str,
@@ -1471,8 +1505,8 @@ fn install_downloaded_patch(
     if let Err(e) = inflated {
         // Only bytes that won't decompress are evidence against the patch:
         // those are tagged `CorruptPatch`. Any other failure is this device's
-        // (disk full, or the files removed by another process's launch
-        // cleanup or rollback, which don't take the update lock), so a later
+        // (disk full, or the files removed by a rollback, which doesn't take
+        // the update lock), so a later
         // attempt tries again. The error is returned as-is, so its cause
         // still classifies.
         if e.downcast_ref::<UpdateError>() == Some(&UpdateError::CorruptPatch) {
@@ -6344,7 +6378,7 @@ mod resume_edge_case_tests {
     fn install_does_not_finish_another_offer() -> Result<()> {
         use crate::cache::lifecycle::PatchState;
         let tmp_dir = TempDir::new().unwrap();
-        let (config, download, _) = downloaded_patch_1(&tmp_dir)?;
+        let (config, download, installed) = downloaded_patch_1(&tmp_dir)?;
         let other_offer = PatchState::Downloaded {
             url: "http://example.com/patch/1".to_string(),
             hash: "0".repeat(64),
@@ -6354,6 +6388,8 @@ mod resume_edge_case_tests {
         crate::cache::disk_io::write(&other_offer, &tmp_dir.path().join("patches/1/state.json"))?;
         assert!(super::install_downloaded_patch(&config, 1, PATCH_HASH, &download, None).is_err());
         assert_eq!(patch_1_state(&tmp_dir), other_offer);
+        // The failed install doesn't keep its inflated file on disk.
+        assert!(!installed.exists());
         Ok(())
     }
 
