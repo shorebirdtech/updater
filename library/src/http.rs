@@ -219,7 +219,17 @@ impl ureq::unversioned::transport::Transport for IdleTransport {
         timeout: ureq::unversioned::transport::NextTimeout,
     ) -> Result<bool, ureq::Error> {
         let bounded = self.bounded(timeout);
-        let result = self.inner.await_input(bounded);
+        // With a socket timeout set (SO_RCVTIMEO), Linux doesn't restart a
+        // read that a signal interrupted even for SA_RESTART handlers; it
+        // returns EINTR. Nothing was read, so wait again.
+        let result = loop {
+            match self.inner.await_input(bounded) {
+                Err(ureq::Error::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted => {
+                    continue;
+                }
+                r => break r,
+            }
+        };
         self.idle_error(timeout, bounded, result)
     }
 
