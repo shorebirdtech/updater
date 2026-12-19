@@ -15,7 +15,8 @@ pub struct Request<'a> {
     pub url: &'a str,
     pub headers: &'a [(&'a str, &'a str)],
     pub body: &'a [u8],
-    /// The longest the whole request may take, or `None` for no limit.
+    /// The longest the whole request may take, or `None` for no limit
+    /// beyond the transport's idle timeout.
     pub timeout: Option<Duration>,
 }
 
@@ -92,28 +93,140 @@ fn tls_crypto_provider() -> rustls::crypto::CryptoProvider {
     rustls::crypto::aws_lc_rs::default_provider()
 }
 
+/// The longest a connection may wait for the server, with nothing sent or
+/// received, before the request fails. A slow but steady download never
+/// times out; a stalled one does, instead of holding the update (and the
+/// updater's lock) for the life of the process. The engine's clients use
+/// the same value.
+#[cfg(any(not(engine_http), test))]
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The agent `ureq_send` uses, failing a connection idle for `idle`.
+#[cfg(any(not(engine_http), test))]
+fn ureq_agent(idle: Duration) -> ureq::Agent {
+    use ureq::tls::{RootCerts, TlsConfig};
+    use ureq::unversioned::resolver::DefaultResolver;
+    use ureq::unversioned::transport::{Connector, DefaultConnector};
+
+    let config = ureq::Agent::config_builder()
+        // Statuses are the caller's to judge, so ureq must not turn 4xx/5xx
+        // into errors.
+        .http_status_as_error(false)
+        // Also refuses a redirect to a plain http URL.
+        .https_only(!crate::network::HTTP_ALLOWED)
+        .tls_config(
+            TlsConfig::builder()
+                .root_certs(RootCerts::PlatformVerifier)
+                .unversioned_rustls_crypto_provider(std::sync::Arc::new(tls_crypto_provider()))
+                .build(),
+        )
+        // Opening the connection and the TLS handshake happen before
+        // `IdleTimeout` wraps it.
+        .timeout_connect(Some(idle))
+        .build();
+    let connector = DefaultConnector::new().chain(IdleTimeout(idle));
+    ureq::Agent::with_parts(config, connector, DefaultResolver::default())
+}
+
+/// Bounds every wait on a connection (for the response, for the next body
+/// bytes, to send) at an idle timeout. ureq has only timeouts for a whole
+/// phase (the whole body, say), which also fail a large download on a slow
+/// network; each wait here is one socket read or write, so the limit is on
+/// time without progress.
+#[cfg(any(not(engine_http), test))]
+#[derive(Debug)]
+struct IdleTimeout(Duration);
+
+#[cfg(any(not(engine_http), test))]
+impl ureq::unversioned::transport::Connector<Box<dyn ureq::unversioned::transport::Transport>>
+    for IdleTimeout
+{
+    type Out = IdleTransport;
+
+    fn connect(
+        &self,
+        _: &ureq::unversioned::transport::ConnectionDetails,
+        chained: Option<Box<dyn ureq::unversioned::transport::Transport>>,
+    ) -> Result<Option<IdleTransport>, ureq::Error> {
+        Ok(chained.map(|inner| IdleTransport {
+            inner,
+            idle: self.0,
+        }))
+    }
+}
+
+#[cfg(any(not(engine_http), test))]
+#[derive(Debug)]
+struct IdleTransport {
+    inner: Box<dyn ureq::unversioned::transport::Transport>,
+    idle: Duration,
+}
+
+#[cfg(any(not(engine_http), test))]
+impl IdleTransport {
+    /// `timeout`, or the idle timeout if that comes first.
+    fn bounded(
+        &self,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> ureq::unversioned::transport::NextTimeout {
+        use ureq::unversioned::transport::time::Duration as UreqDuration;
+        if *timeout.after <= self.idle {
+            return timeout;
+        }
+        ureq::unversioned::transport::NextTimeout {
+            after: UreqDuration::Exact(self.idle),
+            ..timeout
+        }
+    }
+}
+
+#[cfg(any(not(engine_http), test))]
+impl ureq::unversioned::transport::Transport for IdleTransport {
+    fn buffers(&mut self) -> &mut dyn ureq::unversioned::transport::Buffers {
+        self.inner.buffers()
+    }
+
+    fn transmit_output(
+        &mut self,
+        amount: usize,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<(), ureq::Error> {
+        let timeout = self.bounded(timeout);
+        self.inner.transmit_output(amount, timeout)
+    }
+
+    fn await_input(
+        &mut self,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<bool, ureq::Error> {
+        let timeout = self.bounded(timeout);
+        self.inner.await_input(timeout)
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.inner.is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        self.inner.is_tls()
+    }
+}
+
 /// Sends through `ureq`.
 #[cfg(any(not(engine_http), test))]
 pub fn ureq_send(request: &Request, handler: &mut dyn ResponseHandler) -> anyhow::Result<()> {
-    use std::io::{ErrorKind, Read};
-    use ureq::tls::{RootCerts, TlsConfig};
+    static AGENT: std::sync::LazyLock<ureq::Agent> =
+        std::sync::LazyLock::new(|| ureq_agent(IDLE_TIMEOUT));
+    ureq_send_with(&AGENT, request, handler)
+}
 
-    // Statuses are the caller's to judge, so ureq must not turn 4xx/5xx into
-    // errors.
-    static AGENT: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
-        ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            // Also refuses a redirect to a plain http URL.
-            .https_only(!crate::network::HTTP_ALLOWED)
-            .tls_config(
-                TlsConfig::builder()
-                    .root_certs(RootCerts::PlatformVerifier)
-                    .unversioned_rustls_crypto_provider(std::sync::Arc::new(tls_crypto_provider()))
-                    .build(),
-            )
-            .build()
-            .new_agent()
-    });
+#[cfg(any(not(engine_http), test))]
+fn ureq_send_with(
+    agent: &ureq::Agent,
+    request: &Request,
+    handler: &mut dyn ResponseHandler,
+) -> anyhow::Result<()> {
+    use std::io::{ErrorKind, Read};
 
     let mut builder = ureq::http::Request::builder()
         .method(request.method)
@@ -124,11 +237,11 @@ pub fn ureq_send(request: &Request, handler: &mut dyn ResponseHandler) -> anyhow
     let http_request = builder
         .body(request.body)
         .map_err(|e| anyhow::anyhow!("Invalid HTTP request for URL {}: {e}", request.url))?;
-    let http_request = AGENT
+    let http_request = agent
         .configure_request(http_request)
         .timeout_global(request.timeout)
         .build();
-    let response = match AGENT.run(http_request) {
+    let response = match agent.run(http_request) {
         Ok(response) => response,
         // Keep ureq's error as the cause, so logs and the failure event say
         // why the server couldn't be reached (an untrusted certificate, a DNS
@@ -183,6 +296,102 @@ mod tests {
             .collect();
         assert_eq!(groups[0], rustls::NamedGroup::X25519MLKEM768);
         assert!(groups.contains(&rustls::NamedGroup::X25519));
+    }
+
+    /// Serves one request on a local port, answering with `respond`, and
+    /// returns its URL.
+    fn serve_once(respond: fn(&mut std::net::TcpStream)) -> String {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/patch", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0u8; 1];
+            while !request.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                request.push(byte[0]);
+            }
+            respond(&mut stream);
+        });
+        url
+    }
+
+    struct Collect(Vec<u8>);
+    impl ResponseHandler for Collect {
+        fn on_response(&mut self, _: u16, _: &[Header]) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn on_body(&mut self, data: &[u8]) -> anyhow::Result<()> {
+            self.0.extend_from_slice(data);
+            Ok(())
+        }
+    }
+
+    /// Gets `url` with no overall timeout through an agent whose idle
+    /// timeout is 300 ms.
+    fn get_with_short_idle_timeout(url: &str) -> (anyhow::Result<()>, Vec<u8>, Duration) {
+        let agent = ureq_agent(Duration::from_millis(300));
+        let request = Request {
+            method: "GET",
+            url,
+            headers: &[],
+            body: &[],
+            timeout: None,
+        };
+        let mut body = Collect(Vec::new());
+        let start = std::time::Instant::now();
+        let result = ureq_send_with(&agent, &request, &mut body);
+        (result, body.0, start.elapsed())
+    }
+
+    #[test]
+    fn server_that_never_answers_times_out_as_network() {
+        let url = serve_once(|_| std::thread::sleep(Duration::from_secs(10)));
+        let (result, _, elapsed) = get_with_short_idle_timeout(&url);
+        let err = result.unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<NetworkError>(),
+            Some(&NetworkError::Transport),
+            "{err:#}"
+        );
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+    }
+
+    #[test]
+    fn download_that_stalls_mid_body_times_out_as_network() {
+        use std::io::Write;
+        let url = serve_once(|stream| {
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial");
+            let _ = stream.flush();
+            std::thread::sleep(Duration::from_secs(10));
+        });
+        let (result, body, elapsed) = get_with_short_idle_timeout(&url);
+        let err = result.unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<NetworkError>(),
+            Some(&NetworkError::Transport),
+            "{err:#}"
+        );
+        assert_eq!(body, b"partial");
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+    }
+
+    /// The limit is on time without progress, not on the whole download.
+    #[test]
+    fn slow_but_steady_download_does_not_time_out() {
+        use std::io::Write;
+        let url = serve_once(|stream| {
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n");
+            for _ in 0..10 {
+                std::thread::sleep(Duration::from_millis(100));
+                let _ = stream.write_all(b"x");
+                let _ = stream.flush();
+            }
+        });
+        let (result, body, elapsed) = get_with_short_idle_timeout(&url);
+        result.unwrap();
+        assert_eq!(body, b"xxxxxxxxxx");
+        assert!(elapsed > Duration::from_millis(900), "{elapsed:?}");
     }
 
     #[test]
