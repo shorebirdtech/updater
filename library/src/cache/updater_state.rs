@@ -35,8 +35,7 @@ pub const MAX_REPORTED_CRASH_HASHES: usize = 64;
 /// written. On a release-version change or unparseable state we wipe
 /// these and keep going. `state.json` is intentionally absent — it's
 /// rewritten in place with the preserved `client_id` (so removing it
-/// would lose the only thing we want to carry forward). The lock files are
-/// absent too: deleting one another process holds would let two hold it.
+/// would lose the only thing we want to carry forward).
 ///
 /// `patches_state.json` is the legacy file from the prior `PatchManager`
 /// implementation; carrying it forward would orphan ~few-KB of stale

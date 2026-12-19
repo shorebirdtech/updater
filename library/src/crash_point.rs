@@ -9,10 +9,35 @@
 #[cfg(test)]
 pub const CRASH_AT_ENV: &str = "SHOREBIRD_TEST_CRASH_AT";
 
+/// See [`set_step_hook`].
+#[cfg(test)]
+pub type StepHook = Box<dyn FnMut(&str)>;
+
+#[cfg(test)]
+thread_local! {
+    static STEP_HOOK: std::cell::RefCell<Option<StepHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Calls `hook` with the step's name at each crash point this thread reaches,
+/// until replaced: a test's stand-in for another process acting between two
+/// steps. It's taken out while it runs, so steps it reaches itself don't
+/// call it again.
+#[cfg(test)]
+pub fn set_step_hook(hook: Option<StepHook>) {
+    STEP_HOOK.with(|h| *h.borrow_mut() = hook);
+}
+
 /// The process stops dead here when a test asks for this point.
 #[cfg(test)]
 pub fn crash_point(step: &str) {
     use std::sync::atomic::{AtomicUsize, Ordering};
+    if let Some(mut hook) = STEP_HOOK.with(|h| h.borrow_mut().take()) {
+        hook(step);
+        STEP_HOOK.with(|h| {
+            h.borrow_mut().get_or_insert(hook);
+        });
+    }
     static REACHED: AtomicUsize = AtomicUsize::new(0);
     let Ok(at) = std::env::var(CRASH_AT_ENV) else {
         return;
