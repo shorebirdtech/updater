@@ -50,6 +50,7 @@ const SHOREBIRD_OWNED_PATHS: &[&str] = &[
     "pointers.json",
     "patches_state.json",
     PENDING_CRASH_FILE_NAME,
+    crate::boot_watch::BOOT_CRASH_FILE_NAME,
 ];
 
 /// Records the updater's "state of the world": which patches we have
@@ -434,6 +435,15 @@ impl UpdaterState {
     /// boot breadcrumb regardless of whether it matched.
     pub fn record_boot_failure_for_patch(&mut self, patch_number: usize) -> Result<()> {
         self.lifecycle.record_boot_failure(patch_number)
+    }
+
+    /// Records that a boot of `patch_number` died with no crash seen: retries
+    /// it, or marks it `Bad{BootCrash}` once it has died too often.
+    pub fn record_uncrashed_boot_death_for_patch(
+        &mut self,
+        patch_number: usize,
+    ) -> Result<super::lifecycle::UncrashedBootDeath> {
+        self.lifecycle.record_uncrashed_boot_death(patch_number)
     }
 
     /// Records that the in-flight boot succeeded. Returns the patch recorded

@@ -1,5 +1,5 @@
 {
-  "description": "A death after launch_resumed (the root isolate launching), before the outcome, marks the patch Bad on the next launch, which boots the release.",
+  "description": "A crash record left by an earlier boot (its boot_started_at differs from the breadcrumb's) says nothing about this death: it is retried as one with no crash seen, and the record is removed.",
   "files": {
     "storage/state.json": {
       "json": {
@@ -12,9 +12,12 @@
       "json": {
         "next_boot_patch": 1,
         "last_booted_patch": null,
-        "currently_booting_patch": null,
-        "boot_started_at": null
+        "currently_booting_patch": 1,
+        "boot_started_at": 1700000000
       }
+    },
+    "storage/boot_crash.txt": {
+      "text": "v1 patch=1 boot_started_at=1699990000 signal=11\n"
     },
     "storage/patches/1/state.json": {
       "json": {
@@ -33,45 +36,29 @@
       "expect": true
     },
     {
-      "call": "report_launch_start"
-    },
-    {
-      "call": "report_launch_paused"
-    },
-    {
-      "call": "report_launch_resumed",
+      "call": "next_boot_patch_number",
+      "expect": 1,
       "expect_files": {
         "storage/pointers.json": {
           "json": {
             "next_boot_patch": 1,
             "last_booted_patch": null,
-            "currently_booting_patch": 1,
-            "boot_started_at": "<number>"
+            "currently_booting_patch": null,
+            "boot_started_at": null,
+            "boot_retries": {
+              "patch": 1,
+              "deaths": 1
+            }
           }
-        }
-      }
-    },
-    {
-      "call": "restart"
-    },
-    {
-      "call": "init",
-      "expect": true
-    },
-    {
-      "call": "next_boot_patch_number",
-      "expect": 0,
-      "expect_files": {
+        },
         "storage/patches/1/state.json": {
           "json": {
-            "kind": "Bad",
-            "reason": "BootCrash",
-            "hash": null,
+            "kind": "Installed",
             "signature": null,
             "size": 5
           }
         },
-        "storage/patches/1/dlc.vmcode": {
+        "storage/boot_crash.txt": {
           "absent": true
         }
       }

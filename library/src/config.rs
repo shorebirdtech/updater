@@ -85,6 +85,7 @@ pub fn testing_reset_config() {
     LAUNCH_OUTCOME_REPORTED.store(false, std::sync::atomic::Ordering::SeqCst);
     crate::updater::testing_reset_unreadable_state();
     crate::crash_reporting::reset_for_test();
+    crate::boot_watch::reset_for_test();
 }
 
 pub fn check_initialized_and_call<F, R>(

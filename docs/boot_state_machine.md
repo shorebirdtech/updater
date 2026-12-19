@@ -22,7 +22,12 @@ Release-level pointers live in `pointers.json` (`ReleasePointers` in
 | `next_boot_patch` | `Option<usize>` | The patch to boot on next app start. Set when a patch is installed. |
 | `last_booted_patch` | `Option<usize>` | The patch that last completed a successful boot cycle. Our "known good" state. |
 | `currently_booting_patch` | `Option<usize>` | Boot breadcrumb: set when boot starts and again when the root isolate launches, cleared while paused and on success/failure. If set on init, the previous boot crashed. |
-| `boot_started_at` | `Option<u64>` | When the breadcrumb was set; diagnostic only. |
+| `boot_started_at` | `Option<u64>` | When the breadcrumb was set. Ties a crash record to the boot that wrote it, and is reported in failure events. |
+| `boot_retries` | `Option<{patch, deaths}>` | Consecutive boots of one patch that died with no crash seen. Omitted when none. Cleared by a successful boot or a recorded failure. |
+
+The boot watch (`boot_watch.rs`) adds one more file, `boot_crash.txt`, written
+only by the signal handler when a fatal signal arrives during a boot, and
+removed at the next init.
 
 Each patch has its own lifecycle state in `patches/{N}/state.json`
 (`PatchState`): `Downloading`, `Downloaded`, `Installed`, or `Bad`. A `Bad`
@@ -47,7 +52,8 @@ release.
     init()                                        ConfigureShorebird()
        │
        ├─► Check currently_booting_patch
-       │   └─► If set: previous boot crashed → mark patch Bad, fall back
+       │   └─► If set: previous boot died. Crash record for that boot → mark
+       │       patch Bad, fall back. None → retry it (up to MAX_BOOT_RETRIES)
        │
        ▼
     Engine validates and gets next_boot_patch path
@@ -58,27 +64,31 @@ release.
        │
        └─► report_launch_start()  [once per process, guarded in the engine]
        │   ├─► running_patch = next_boot_patch
-       │   └─► currently_booting_patch = next_boot_patch
+       │   ├─► currently_booting_patch = next_boot_patch
+       │   └─► watch the boot for a fatal signal
        │
        ▼
     Shell::Shell() constructor, Dart VM created
        │
        └─► report_launch_paused()  [once per process, guarded in the engine]
-       │   └─► currently_booting_patch = None (nothing promoted)
+       │   ├─► currently_booting_patch = None (nothing promoted)
+       │   └─► stop watching
        │
        ▼
     Shell::RunEngine(), just before Engine::Run()
        │
        └─► report_launch_resumed()  [once per process, guarded in the engine]
-       │   └─► currently_booting_patch = running_patch
+       │   ├─► currently_booting_patch = running_patch
+       │   └─► watch the boot again
        │
        ▼
     Engine::Run() returns: root isolate created from the snapshot
        │
        └─► report_launch_success()  [once per process, guarded in the engine]
        │   ├─► last_booted_patch = currently_booting_patch
-       │   ├─► currently_booting_patch = None
-       │   └─► cleanup of patches older than last_booted_patch
+       │   ├─► currently_booting_patch = None, boot_retries = None
+       │   ├─► cleanup of patches older than last_booted_patch
+       │   └─► stop watching
        │
        └─► start_update_thread()  [if auto_update, started by the engine]
        │   └─► patch check reports running_patch
@@ -89,7 +99,17 @@ release.
 
 ### Crash Recovery
 
-If the app crashes between `report_launch_start()` and
+A process can die while booting for reasons that aren't the patch: Android's
+low-memory killer, a user swiping the app away, iOS jetsam or its launch
+watchdog. Those arrive as `SIGKILL`, which no handler sees. A crash arrives as
+a signal we can catch. So while a boot is in progress (the same window as the
+breadcrumb), the updater's signal handler for `SIGSEGV`, `SIGBUS`, `SIGABRT`,
+`SIGILL` and `SIGTRAP` writes `boot_crash.txt` (the patch, the boot's
+`boot_started_at`, the signal) before it chains to the previous handler. The
+handlers are installed on Unix only (Android, iOS, macOS, Linux) and chain
+like any crash reporter's; elsewhere nothing is recorded.
+
+If the app dies between `report_launch_start()` and
 `report_launch_paused()`, or between `report_launch_resumed()` and the
 outcome (`report_launch_success()` or `report_launch_failure()`):
 
@@ -97,9 +117,20 @@ outcome (`report_launch_success()` or `report_launch_failure()`):
 2. New process starts, calls `init()`
 3. `handle_prior_boot_failure_if_necessary()` sees `currently_booting_patch` is
    set
-4. Marks that patch `Bad { BootCrash }` and clears the breadcrumb
-5. Recomputes `next_boot_patch`: `last_booted_patch` if it is still
-   `Installed`, otherwise the base release
+4. **Crash record for this boot** (same patch and `boot_started_at`): marks
+   the patch `Bad { BootCrash }`, clears the breadcrumb and recomputes
+   `next_boot_patch` (`last_booted_patch` if it is still `Installed`,
+   otherwise the base release). Queues `__patch_install_failure__` with
+   `death=crash,signal=N`.
+5. **No crash record**: a kill, or a crash our handler never saw (a crash
+   reporter that ends the process itself, an uncaught Java exception, which
+   Android ends with `SIGKILL`, a platform with no handler). Clears the
+   breadcrumb, keeps the patch next boot and counts the death in
+   `boot_retries`, queuing a `boot_death_retried` diagnostic. The death after
+   `MAX_BOOT_RETRIES` (2) in a row is handled as in 4, with
+   `death=no_crash_seen,deaths=3`. A patch that crashes in a way we can't see
+   costs the user at most two more failed launches than one we can.
+6. Removes `boot_crash.txt`.
 
 An engine that is built and never run (add-to-app) stops at paused, with
 nothing armed: a process that ends there doesn't mark the patch `Bad`. A
@@ -181,6 +212,9 @@ engine did boot. Every lifecycle side effect keys off the launch reports:
    immediately
 6. **Bad patches are permanent**: A `Bad` tombstone is never retried for this
    release
+7. **A seen crash is never retried**: a boot death with a crash record marks
+   the patch `Bad` at once; only deaths with no crash seen are retried, at most
+   `MAX_BOOT_RETRIES` times in a row
 
 ## API Behavior
 
@@ -235,16 +269,18 @@ This could cause issues if:
    process)
 3. Process A completes, clears flag
 4. Process B is killed before completing
-5. On restart: crash recovery sees flag set (by Process B) and marks patch as
-   bad
+5. On restart: crash recovery sees flag set (by Process B). With no crash
+   record, the patch is retried rather than marked bad, unless it happens more
+   than `MAX_BOOT_RETRIES` times in a row
 
 ## Testing
 
 Unit tests in `library/src/updater.rs` verify the boot state machine:
 
 - `multi_engine_tests::multi_engine_false_positive_rollback`: Demonstrates what
-  happens if `report_launch_start()` is called twice in one process (a false
-  positive rollback), which is why the engine guards the call
+  happens if `report_launch_start()` is called twice in one process (a death
+  the next launch would count against the patch), which is why the engine
+  guards the call
 - `multi_engine_tests::interleaved_boot_calls_success_clears_flag`: Verifies
   that `report_launch_success()` properly clears the booting flag
 - `state_recovery_tests`: Crash recovery on init
