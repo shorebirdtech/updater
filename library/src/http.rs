@@ -432,6 +432,38 @@ mod tests {
         assert!(elapsed > Duration::from_millis(1900), "{elapsed:?}");
     }
 
+    /// Signals that interrupt a read (the Dart VM's, say) don't fail the
+    /// request.
+    #[cfg(unix)]
+    #[test]
+    fn signals_during_a_read_do_not_fail_the_request() {
+        use std::io::Write;
+        use std::os::unix::thread::JoinHandleExt;
+        extern "C" fn ignore(_: libc::c_int) {}
+        // SAFETY: installs a handler that does nothing, with SA_RESTART as
+        // the VM's are.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = ignore as extern "C" fn(libc::c_int) as usize;
+            action.sa_flags = libc::SA_RESTART;
+            libc::sigaction(libc::SIGUSR2, &action, std::ptr::null_mut());
+        }
+        let url = serve_once(|stream| {
+            std::thread::sleep(Duration::from_millis(500));
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        });
+        let request =
+            std::thread::spawn(move || get_with_idle_timeout(&url, Duration::from_secs(5)));
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(20));
+            // SAFETY: the thread is alive until joined below.
+            unsafe { libc::pthread_kill(request.as_pthread_t(), libc::SIGUSR2) };
+        }
+        let (result, body, _) = request.join().unwrap();
+        result.unwrap();
+        assert_eq!(body, b"ok");
+    }
+
     #[test]
     fn find_header_ignores_case() {
         let headers = vec![Header {
