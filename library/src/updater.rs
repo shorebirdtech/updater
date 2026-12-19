@@ -7667,12 +7667,21 @@ mod crash_point_tests {
                 "hello world".as_bytes(),
             );
             let children: Vec<_> = (0..4).map(|_| start(tmp.path(), &url, None)).collect();
-            for launch in children.into_iter().map(finish) {
+            let launches: Vec<_> = children.into_iter().map(finish).collect();
+            // Every process's log, since the one that marks the patch bad
+            // isn't the one that then finds it so.
+            let logs = || {
+                launches
+                    .iter()
+                    .map(|l| format!("{}\n{}", l.result, l.log))
+                    .collect::<Vec<_>>()
+                    .join("\n----\n")
+            };
+            for launch in &launches {
                 assert!(
                     !launch.result.contains("UpdateIsBadPatch"),
-                    "trial {trial}: {}\n{}",
-                    launch.result,
-                    launch.log
+                    "trial {trial}:\n{}",
+                    logs()
                 );
             }
             assert_installed(tmp.path(), &launch(tmp.path(), &url, None), "the race");
