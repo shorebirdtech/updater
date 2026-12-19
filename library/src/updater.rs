@@ -1477,6 +1477,9 @@ fn install_downloaded_patch(
         // still classifies.
         if e.downcast_ref::<UpdateError>() == Some(&UpdateError::CorruptPatch) {
             mark_patch_bad(patch_number, BadReason::InvalidPatchBytes);
+        } else {
+            // Don't leave a partial file on a full disk.
+            let _ = fs::remove_file(&installed_path);
         }
         return Err(e);
     }
@@ -1541,7 +1544,19 @@ fn finalize_installed_patch(
                 }
                 lc.record_install_complete(patch_number, size)?
             }
-            None => lc.record_asset_only_install_complete(patch_number)?,
+            None => {
+                // An asset-only patch has no state until now, so launch code
+                // that removes patch directories (after a newer patch boots,
+                // say) doesn't know to keep its directory.
+                let assets = lc.installed_assets_dir(patch_number);
+                if !crate::cache::asset_manifest::manifest_path(&assets).is_file() {
+                    anyhow::bail!(
+                        "Patch {patch_number}'s assets were removed during install; \
+                        not installing it."
+                    );
+                }
+                lc.record_asset_only_install_complete(patch_number)?
+            }
         }
         // The patch this process loaded stays installed even while no boot
         // breadcrumb names it (an engine built and not yet run).
@@ -6304,6 +6319,21 @@ mod resume_edge_case_tests {
         assert!(super::install_downloaded_patch(&config, 1, &wrong_hash, &download, None).is_err());
         assert_eq!(patch_1_state(&tmp_dir), other_install);
         assert!(installed.exists());
+        Ok(())
+    }
+
+    /// An asset-only install whose assets were removed before it finished
+    /// isn't recorded installed (it would fail validation at the next launch
+    /// and be marked bad).
+    #[serial]
+    #[test]
+    fn asset_only_install_without_its_assets_is_not_recorded() -> Result<()> {
+        let tmp_dir = TempDir::new().unwrap();
+        init_for_testing(&tmp_dir, None);
+        let config = crate::config::with_config(|c| Ok(c.clone()))?;
+        fs::create_dir_all(tmp_dir.path().join("patches/1/assets"))?;
+        assert!(super::finalize_installed_patch(&config, 1, None).is_err());
+        assert!(!tmp_dir.path().join("patches/1/state.json").exists());
         Ok(())
     }
 
