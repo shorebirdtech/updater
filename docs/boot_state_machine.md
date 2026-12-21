@@ -227,9 +227,18 @@ If multiple processes access the same state file:
 - Each process has its own Java `initCalled` flag
 - Each process has its own Rust global config
 - BUT they share the same on-disk state files
-- No cross-process locking exists
 
-This could cause issues if:
+Two advisory file locks in the cache directory (`library/src/cache/state_lock.rs`)
+keep them from corrupting each other:
+- `state.lock` is held across each load, mutate and save of the state files.
+  A process waits at most 500 ms for it, then goes on unlocked rather than
+  hang its main thread.
+- `update.lock` is held for a whole update (patch check, download, install),
+  so only one process updates at a time. Nothing waits on it: a process that
+  can't take it skips the update.
+
+The locks make each write atomic; they don't give each process its own boot
+state. This could still cause issues if:
 1. Process A sets `currently_booting_patch`
 2. Process B also sets `currently_booting_patch` (it's the first engine in THAT
    process)
