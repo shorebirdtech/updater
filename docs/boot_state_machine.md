@@ -228,16 +228,25 @@ If multiple processes access the same state file:
 - Each process has its own Rust global config
 - BUT they share the same on-disk state files
 
-Two advisory file locks in the cache directory (`library/src/cache/state_lock.rs`)
-keep them from corrupting each other:
+Two advisory file locks in the app storage directory (`storage_dir`, next to the
+state files; `library/src/cache/state_lock.rs`) keep them from corrupting each
+other:
 - `state.lock` is held across each load, mutate and save of the state files.
-  A process waits at most 500 ms for it, then goes on unlocked rather than
-  hang its main thread.
-- `update.lock` is held for a whole update (patch check, download, install),
-  so only one process updates at a time. Nothing waits on it: a process that
-  can't take it skips the update.
+  A process waits at most 500 ms per acquisition (startup takes it several
+  times) for it, then goes on unlocked rather than hang its main thread. If the
+  file can't be opened or locked, it goes on unlocked at once.
+- `update.lock` is held for a whole update (`update_internal`: queued-event
+  flush, patch check, download, install, rollback handling). Nothing waits on
+  it: a process that can't take it skips the update and returns
+  `UpdateAlreadyInProgress` (`SHOREBIRD_UPDATE_IN_PROGRESS` to Dart). Startup
+  also tries it (without waiting) before sweeping orphaned patch directories,
+  and skips the sweep if an update is running. It must stay non-blocking: an
+  update holds `update.lock` then waits for `state.lock`, startup holds
+  `state.lock` then tries `update.lock`.
 
-The locks make each write atomic; they don't give each process its own boot
+The locks make each load, mutate and save exclusive across processes, best
+effort; crash-safe writes come from write-then-rename (`cache/disk_io.rs`). They
+don't give each process its own boot
 state. This could still cause issues if:
 1. Process A sets `currently_booting_patch`
 2. Process B also sets `currently_booting_patch` (it's the first engine in THAT
