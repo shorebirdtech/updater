@@ -246,15 +246,15 @@ other:
 
 The locks make each load, mutate and save exclusive across processes, best
 effort; crash-safe writes come from write-then-rename (`cache/disk_io.rs`). They
-don't give each process its own boot
-state. This could still cause issues if:
-1. Process A sets `currently_booting_patch`
-2. Process B also sets `currently_booting_patch` (it's the first engine in THAT
-   process)
-3. Process A completes, clears flag
-4. Process B is killed before completing
-5. On restart: crash recovery sees flag set (by Process B) and marks patch as
-   bad
+don't give each process its own boot state: `currently_booting_patch` is one
+field shared by every process, so the order of events across processes still
+matters:
+1. **Missed crash.** Process A and process B both boot patch N and set
+   `currently_booting_patch`. A reports success and clears the flag; B then
+   crashes during boot. Nothing is armed, so the crash goes undetected.
+2. **False rollback.** Process A is still booting patch N (flag set) when
+   process B starts. B's init sees the flag, treats it as a crash, and marks N
+   bad. Nothing checks whether the process that set the flag is still alive.
 
 ## Testing
 
