@@ -53,6 +53,8 @@ words:
   - embedder
   - embedders
   - eMudhra
+  - sandboxed
+  - unsandboxed
   - EOCD
   - flate
   - endtemplate
