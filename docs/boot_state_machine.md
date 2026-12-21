@@ -227,16 +227,34 @@ If multiple processes access the same state file:
 - Each process has its own Java `initCalled` flag
 - Each process has its own Rust global config
 - BUT they share the same on-disk state files
-- No cross-process locking exists
 
-This could cause issues if:
-1. Process A sets `currently_booting_patch`
-2. Process B also sets `currently_booting_patch` (it's the first engine in THAT
-   process)
-3. Process A completes, clears flag
-4. Process B is killed before completing
-5. On restart: crash recovery sees flag set (by Process B) and marks patch as
-   bad
+Two advisory file locks in the app storage directory (`storage_dir`, next to the
+state files; `library/src/cache/state_lock.rs`) keep them from corrupting each
+other:
+- `state.lock` is held across each load, mutate and save of the state files.
+  A process waits at most 500 ms per acquisition (startup takes it several
+  times) for it, then goes on unlocked rather than hang its main thread. If the
+  file can't be opened or locked, it goes on unlocked at once.
+- `update.lock` is held for a whole update (`update_internal`: queued-event
+  flush, patch check, download, install, rollback handling). Nothing waits on
+  it: a process that can't take it skips the update and returns
+  `UpdateAlreadyInProgress` (`SHOREBIRD_UPDATE_IN_PROGRESS` to Dart). Startup
+  also tries it (without waiting) before sweeping orphaned patch directories,
+  and skips the sweep if an update is running. It must stay non-blocking: an
+  update holds `update.lock` then waits for `state.lock`, startup holds
+  `state.lock` then tries `update.lock`.
+
+The locks make each load, mutate and save exclusive across processes, best
+effort; crash-safe writes come from write-then-rename (`cache/disk_io.rs`). They
+don't give each process its own boot state: `currently_booting_patch` is one
+field shared by every process, so the order of events across processes still
+matters:
+1. **Missed crash.** Process A and process B both boot patch N and set
+   `currently_booting_patch`. A reports success and clears the flag; B then
+   crashes during boot. Nothing is armed, so the crash goes undetected.
+2. **False rollback.** Process A is still booting patch N (flag set) when
+   process B starts. B's init sees the flag, treats it as a crash, and marks N
+   bad. Nothing checks whether the process that set the flag is still alive.
 
 ## Testing
 
