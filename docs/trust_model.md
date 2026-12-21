@@ -15,9 +15,12 @@
 3. **Client is intentionally simple.** It defends itself against misbehaving
    servers, but does not try to work around any misbehavior of servers or bad
    networks.
-4. **Disk is not a source of truth.** The disk is trusted (at least on mobile
-   where the OS offers containers), but where possible, everything is always
-   re-verified off of the network.
+4. **Disk is a cache, not a source of truth.** The updater's files are soft
+   state. Each update reconciles them against the latest patch check, verified
+   against the key in the app package; anything that doesn't match is
+   discarded and fetched again. An installed patch is trusted at boot, which
+   relies on the OS keeping other apps out of the app's storage (true on
+   mobile, not on desktop).
 
 Prior to Oct 2026, patch-signing was optional, off by default and TLS was the
 default source of patch identity. As of Oct 2026, in part in response to
