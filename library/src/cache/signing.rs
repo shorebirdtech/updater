@@ -47,7 +47,7 @@ pub fn check_patch_signature(
 ///
 /// Given a public_key.pem file, this writes the SubjectPublicKeyInfo form (add
 /// `-RSAPublicKey_out` for PKCS#1):
-///   openssl rsa -pubin -in public_key.pem -outform DER | base64
+///   openssl rsa -pubin -in public_key.pem -outform DER | openssl base64 -A
 ///
 /// The signature is RSASSA-PKCS1-v1_5 with SHA-256, checked by the engine's
 /// verifier (see `EngineCallbacks::verify_signature`).
