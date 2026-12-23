@@ -3864,7 +3864,9 @@ patch_verification: bogus_mode
 
     // cspell:ignore outform dgst
     // A throwaway RSA key pair made for these tests (only the public half is
-    // kept), as `patch_public_key` expects it: base64 DER `RSAPublicKey`.
+    // kept), as base64 DER PKCS#1 `RSAPublicKey`. `patch_public_key` may also be
+    // a SubjectPublicKeyInfo (see `check_signature`), but the tests' verifier,
+    // ring, reads only PKCS#1.
     //   openssl genrsa -out k.pem 2048
     //   openssl rsa -in k.pem -RSAPublicKey_out -outform DER | base64
     pub(super) const TEST_PUBLIC_KEY: &str = "MIIBCgKCAQEArCQP+TK07V2b/Oux0AlNIQQ+A4j3dY2A8ITpjrQ+g2x0uv1vTLnX/ykLPwD8LFyS2PupJYUVtG6Djm+UCdoeNCX35+Layveax1dv0p4N/R2Xnhm9DYx/WSbI5HE6hZ4okduTWlkHZXS63WK56vQFHzXkzuQqiMQmcFFv2oDF2lQ/kwHCPqhDYPH5Oy0hILBmu88xQhZUs5DqV/vJz0T+r9PYvYaAvrS1g3v+kwTG7vKUJ1HAm6mZekrUVrdNogbBtPPBVvnhnSWFDPzCZ4mQbWyQfKQVszUOCLS84QPZFgAkAzmeouYfuJnT2sIk6syEk9eVaiYhIdds5nNNZsopYwIDAQAB";

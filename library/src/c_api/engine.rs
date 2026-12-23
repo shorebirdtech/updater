@@ -168,9 +168,9 @@ pub struct EngineCallbacks {
         extern "C" fn(request: *const HttpRequest, callbacks: *const HttpResponseCallbacks) -> i32,
     >,
     /// Returns whether `signature` is a valid RSASSA-PKCS1-v1_5 SHA-256
-    /// signature of `message` by `public_key`, a DER-encoded PKCS#1
-    /// RSAPublicKey with a 2048 to 8192 bit modulus. Must be safe to call
-    /// from any thread.
+    /// signature of `message` by `public_key`, an RSA key with a 2048 to 8192
+    /// bit modulus, DER-encoded as a SubjectPublicKeyInfo or a PKCS#1
+    /// RSAPublicKey. Must be safe to call from any thread.
     pub verify_signature: Option<
         extern "C" fn(
             public_key: *const u8,

@@ -37,15 +37,17 @@ pub fn check_patch_signature(
     check_signature(hash, signature, public_key)
 }
 
-/// `public_key` is a DER base64-encoded RSA public key.
+/// `public_key` is the base64 of an RSA public key in either DER form:
+/// - SubjectPublicKeyInfo (RFC 5280), which names its algorithm. Only engines
+///   with shorebirdtech/flutter#402 read it.
+/// - PKCS#1 `RSAPublicKey`, the bare modulus and exponent. Every engine reads
+///   it.
 ///
-/// Given a public_key.pem file, this can be generated with the following command:
-///   openssl rsa -pubin \
-///     -in public_key.pem \
-///     -inform PEM \
-///     -RSAPublicKey_out \
-///     -outform DER \
-///     -out public_key.der
+/// The updater only decodes the base64; the engine's verifier parses the DER.
+///
+/// Given a public_key.pem file, this writes the SubjectPublicKeyInfo form (add
+/// `-RSAPublicKey_out` for PKCS#1):
+///   openssl rsa -pubin -in public_key.pem -outform DER | base64
 ///
 /// The signature is RSASSA-PKCS1-v1_5 with SHA-256, checked by the engine's
 /// verifier (see `EngineCallbacks::verify_signature`).
