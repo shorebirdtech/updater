@@ -360,8 +360,9 @@ empty-base golden.
 ## Keys
 
 `keys/fixture_private_key.pem` / `keys/fixture_public_key.b64` exist only to
-sign fixtures; they protect nothing. The public key is the base64 DER
-`RSAPublicKey` that `patch_public_key` takes. A signature is
+sign fixtures; they protect nothing. The public key is base64 DER PKCS#1
+`RSAPublicKey`, one of the two forms `patch_public_key` takes (see
+`check_signature` in `library/src/cache/signing.rs`). A signature is
 `base64(RSA-PKCS1v1.5-SHA256(hex sha256 of the artifact))`:
 
 ```sh

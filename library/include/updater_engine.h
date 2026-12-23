@@ -158,9 +158,9 @@ typedef struct ShorebirdEngineCallbacks {
                           const struct ShorebirdHttpResponseCallbacks *callbacks);
   /**
    * Returns whether `signature` is a valid RSASSA-PKCS1-v1_5 SHA-256
-   * signature of `message` by `public_key`, a DER-encoded PKCS#1
-   * RSAPublicKey with a 2048 to 8192 bit modulus. Must be safe to call
-   * from any thread.
+   * signature of `message` by `public_key`, an RSA key with a 2048 to 8192
+   * bit modulus, DER-encoded as a SubjectPublicKeyInfo or a PKCS#1
+   * RSAPublicKey. Must be safe to call from any thread.
    */
   bool (*verify_signature)(const uint8_t *public_key,
                            uintptr_t public_key_length,

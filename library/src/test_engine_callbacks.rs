@@ -120,6 +120,8 @@ extern "C" fn http_request(
     }
 }
 
+/// Reads only PKCS#1 `RSAPublicKey` keys; the engine's verifier also reads
+/// SubjectPublicKeyInfo.
 extern "C" fn verify_signature(
     public_key: *const u8,
     public_key_length: usize,
