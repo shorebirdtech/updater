@@ -7554,7 +7554,13 @@ mod crash_point_tests {
             ),
         };
         stream.write_all(format!("{head}Connection: close\r\n\r\n").as_bytes())?;
-        stream.write_all(body)
+        stream.write_all(body)?;
+        // Close only once the client has. On Windows, dropping the socket
+        // right after the last write sometimes resets the connection, and
+        // the client loses any of the body it hadn't read yet.
+        stream.shutdown(std::net::Shutdown::Write)?;
+        std::io::copy(&mut reader, &mut std::io::sink())?;
+        Ok(())
     }
 
     /// One app launch that runs an update, when a parent test starts this
@@ -7650,8 +7656,9 @@ mod crash_point_tests {
         assert!(
             launch.result.contains("UPDATE_RESULT=Ok(UpdateInstalled)")
                 || launch.result.contains("UPDATE_RESULT=Ok(NoUpdate)"),
-            "after {history}, the next launch didn't install the patch: {}",
-            launch.result
+            "after {history}, the next launch didn't install the patch: {}\n{}",
+            launch.result,
+            launch.log
         );
         let state: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.join("patches/1/state.json")).unwrap())
