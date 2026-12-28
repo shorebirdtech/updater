@@ -1,5 +1,5 @@
 {
-  "description": "What the engine's once-per-process launch guard prevents: a second report_launch_start in the same process, after the update thread installed 2, records 2 as booting and makes it the running patch, though the first engine still runs 1. If the process then dies before a success report, the next launch counts it as a crash of 2: 2 is marked bad and 1 boots.",
+  "description": "What the engine's once-per-process launch guard prevents: a second report_launch_start in the same process, after the update thread installed 2, records 2 as booting and makes it the running patch, though the first engine still runs 1. If the process then crashes before a success report, the next launch blames 2: 2 is marked bad and 1 boots.",
   "base": {
     "file": "bipatch/text_edit/base.bin"
   },
@@ -150,7 +150,7 @@
       "expect": 2
     },
     {
-      "call": "restart"
+      "call": "crash"
     },
     {
       "call": "init",

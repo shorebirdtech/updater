@@ -1,0 +1,116 @@
+{
+  "description": "A process killed while booting patch 1 (no crash record: an OS kill such as a low-memory kill or swipe-away): the next launch keeps patch 1, counts the death in boot_retries, queues a boot_death_retried diagnostic, and boots patch 1 again.",
+  "files": {
+    "storage/state.json": {
+      "json": {
+        "client_id": "00000000-0000-4000-8000-000000000001",
+        "release_version": "1.0.0+1",
+        "queued_events": []
+      }
+    },
+    "storage/pointers.json": {
+      "json": {
+        "next_boot_patch": 1,
+        "last_booted_patch": null,
+        "currently_booting_patch": null,
+        "boot_started_at": null
+      }
+    },
+    "storage/patches/1/state.json": {
+      "json": {
+        "kind": "Installed",
+        "signature": null,
+        "size": 5
+      }
+    },
+    "storage/patches/1/dlc.vmcode": {
+      "text": "hello"
+    }
+  },
+  "steps": [
+    {
+      "call": "init",
+      "expect": true
+    },
+    {
+      "call": "report_launch_start"
+    },
+    {
+      "call": "restart"
+    },
+    {
+      "call": "init",
+      "expect": true,
+      "expect_files": {
+        "storage/pointers.json": {
+          "json": {
+            "next_boot_patch": 1,
+            "last_booted_patch": null,
+            "currently_booting_patch": null,
+            "boot_started_at": null,
+            "boot_retries": {
+              "patch": 1,
+              "deaths": 1
+            }
+          }
+        },
+        "storage/patches/1/state.json": {
+          "json": {
+            "kind": "Installed",
+            "signature": null,
+            "size": 5
+          }
+        },
+        "storage/boot_crash.txt": {
+          "absent": true
+        },
+        "storage/state.json": {
+          "json": {
+            "client_id": "00000000-0000-4000-8000-000000000001",
+            "release_version": "1.0.0+1",
+            "queued_events": [
+              {
+                "app_id": "fixture-app-id",
+                "arch": "<arch>",
+                "client_id": "00000000-0000-4000-8000-000000000001",
+                "event_id": "<uuid>",
+                "type": "__updater_diagnostic__",
+                "patch_number": 1,
+                "platform": "<platform>",
+                "release_version": "1.0.0+1",
+                "timestamp": "<number>",
+                "message": "<prefix:boot_death_retried: patch 1 died while booting with no crash seen (detected_at=>",
+                "kind": "boot_death_retried"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "call": "next_boot_patch_number",
+      "expect": 1
+    },
+    {
+      "call": "report_launch_start",
+      "expect_files": {
+        "storage/pointers.json": {
+          "json": {
+            "next_boot_patch": 1,
+            "last_booted_patch": null,
+            "currently_booting_patch": 1,
+            "boot_started_at": "<number>",
+            "boot_retries": {
+              "patch": 1,
+              "deaths": 1
+            }
+          }
+        }
+      }
+    },
+    {
+      "call": "current_boot_patch_number",
+      "expect": 1
+    }
+  ]
+}

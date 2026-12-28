@@ -1,5 +1,5 @@
 {
-  "description": "Patch 2 crashed while booting; patch 1 booted before. Init tombstones 2 and falls back to 1.",
+  "description": "Patch 2 crashed while booting (its crash record says so); patch 1 booted before. Init tombstones 2 and falls back to 1.",
   "files": {
     "storage/state.json": {
       "json": {
@@ -35,6 +35,9 @@
     },
     "storage/patches/2/dlc.vmcode": {
       "text": "hello"
+    },
+    "storage/boot_crash.txt": {
+      "text": "v1 patch=2 boot_started_at=1700000000 signal=11\n"
     }
   },
   "steps": [
@@ -68,6 +71,9 @@
         },
         "storage/patches/1/dlc.vmcode": {
           "text": "hello"
+        },
+        "storage/boot_crash.txt": {
+          "absent": true
         }
       }
     }

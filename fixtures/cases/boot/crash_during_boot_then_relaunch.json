@@ -1,5 +1,5 @@
 {
-  "description": "Full sequence across three processes: boot patch 1, killed before success; the relaunch rolls back and boots base; the third launch is clean. The failure event goes out right after the relaunch reports launch success.",
+  "description": "Full sequence across three processes: boot patch 1, crashed before success; the relaunch rolls back and boots base; the third launch is clean. The failure event goes out right after the relaunch reports launch success.",
   "files": {
     "storage/state.json": {
       "json": {
@@ -40,7 +40,7 @@
       "expect": 1
     },
     {
-      "call": "restart"
+      "call": "crash"
     },
     {
       "call": "init",
